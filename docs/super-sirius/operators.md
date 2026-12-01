@@ -65,8 +65,6 @@ per-batch sorting; their expanded global result is established by `MERGE_SORT` a
 The planner can query `limit.children[0]->output_order()` before choosing a LIMIT implementation
 and its pipeline boundary. The planner chooses `UNORDERED_STREAMING_LIMIT` only for a resolved `NO_ORDER`;
 `FIXED_ORDER` and unresolved `INSERTION_ORDER` retain `STREAMING_LIMIT` and its full barrier.
-An inline `REPLICATE` also retains that barrier: it can emit several batches per task, and
-publication separates them for LIMIT's one-batch claims.
 
 | Operator | `output_order_preservation()` |
 |---|---|
@@ -78,7 +76,7 @@ publication separates them for LIMIT's one-batch claims.
 | HASH_GROUP_BY, UNGROUPED_AGGREGATE, MERGE_GROUP_BY, MERGE_AGGREGATE | `NO_ORDER` |
 | GPU_SCAN, UNORDERED_STREAMING_LIMIT | `NO_ORDER` |
 | PROJECTION, FILTER, DYNAMIC_FILTER, BUILD_FILTER, STREAMING_LIMIT | `INSERTION_ORDER` |
-| PASSTHROUGH_SINK, CTE, materialized RESULT_COLLECTOR | `INSERTION_ORDER` |
+| PASSTHROUGH_SINK, REPLICATE_PLAN, CTE, materialized RESULT_COLLECTOR | `INSERTION_ORDER` |
 | TABLE_SCAN, COLUMN_DATA_SCAN (including CTE_SCAN), GPU_VALUES | `INSERTION_ORDER` |
 | DUMMY_SCAN, EMPTY_RESULT | `INSERTION_ORDER` |
 | STREAMING_SOURCE, STREAMING_SINK (all routing modes) | `NO_ORDER` |
@@ -300,11 +298,15 @@ Implements LIMIT/OFFSET with a FULL input barrier and serialized slice claims du
 
 Repeats each input row by a count column, then drops that column. The count is always the last input column; row `i` appears `count[i]` times, copies adjacent, in input order. The operator does not know what the count means. Today only the `EXCEPT ALL` / `INTERSECT ALL` lowering builds it (see [set operation planning](physical-plan-generation.md#set-operation-planning)).
 
-- **GPU execution:** `plan_slices` in `gpu_replicate_impl` (`src/op/replicate/gpu_replicate_impl.cu`) takes an `INT64` prefix sum of the counts and, when byte accounting is enabled, a byte prefix weighted by `cudf::row_bit_count`. It limits each slice to `max_rows` rows and uses `max_bytes` as a byte target, which the final row may cross. `materialize` searches the count prefix for each output position to build a gather map, then copies the slice with `cudf::gather`. The planner limits each slice to `INT32_MAX` rows.
-- **Output batches:** one per slice, on the input batch's memory space. An input with no copies gives one empty batch, so downstream operators still see the schema.
-- **Key members:** `_output_limits` (`gpu_replicate_impl::limits`). The planner sets `max_rows` to `INT32_MAX` and `max_bytes` to the `concat_batch_bytes` target, reading 0 as no byte accounting (`SIZE_MAX`).
-- **Errors:** a null or negative count, a non-integer count column, or a batch of the wrong width throws `sirius::internal_exception`. These are planner bugs, not reasons to fall back.
-- **Memory:** one `execute` holds the whole expansion of its input batches, so the limits shape output batches but do not bound peak memory. A key with very many copies is still one task.
+- **Two operators.** `insert_gpu_pipeline_operators` puts a `REPLICATE_PLAN` (`src/op/sirius_physical_replicate_plan.hpp`) below every `REPLICATE`. `REPLICATE_PLAN` is a sink at the end of the pipeline that computes the counts, usually fused after `MERGE_GROUP_BY`. `REPLICATE` heads the next pipeline over a `PARTIAL` edge, so its tasks start as soon as one batch is planned.
+- **Planning:** `REPLICATE_PLAN::execute` runs `plan_slices` in `gpu_replicate_impl` (`src/op/replicate/gpu_replicate_impl.cu`) on each batch. It takes an `INT64` prefix sum of the counts and, when byte accounting is enabled, a byte prefix weighted by `cudf::row_bit_count`. It limits each slice to `max_rows` rows and uses `max_bytes` as a byte target, which the final row may cross. Each slice records its output and input row ranges, the copies before its first input row, and its estimated output bytes. Its `sink` passes each batch and its slices to `REPLICATE::enqueue`. No planning buffer outlives the planning task.
+- **Copying:** `REPLICATE::get_next_task_input_data` hands out one slice per task, oldest batch first, under the operator mutex. The batch stays in `REPLICATE`'s input port until its last slice is claimed, so a non-empty port tells the task creator and the pipeline-finish check that slices remain. `materialize` rebuilds the count prefix over the slice's input rows, searches it for each output position to build a gather map, then copies the slice with `cudf::gather`. An OOM retry reruns the same slice.
+- **Output batches:** one per task, on the input batch's memory space. An input with no copies gives one task with one empty batch, so downstream operators still see the schema.
+- **Reservation:** a task's `replicate_work` reports its slice's output bytes, plus 4 bytes per output row for the gather map and 8 bytes per input row of the slice for the count prefix, as its size, so the reservation and memory history follow the slice, not the whole input batch. With no byte accounting it reports the input batch's bytes in place of the output bytes.
+- **Key members:** `_output_limits` (`gpu_replicate_impl::limits`), copied to `REPLICATE_PLAN`. The planner sets `max_rows` to `INT32_MAX` and `max_bytes` to the `concat_batch_bytes` target, reading 0 as no byte accounting (`SIZE_MAX`).
+- **Errors:** a null or negative count, a non-integer count column, or a batch of the wrong width throws `sirius::internal_exception`, as does a `REPLICATE_PLAN` that does not feed exactly one `REPLICATE`, or a batch in `REPLICATE`'s input port without queued slices. These are planner or operator bugs, not reasons to fall back.
+- **Memory:** a task holds one slice of output plus the downstream operators' working set. A slice larger than the GPU budget still fails after the executor's retries. Every input batch costs one more task than a fused expansion would.
+- **Placement:** a task runs on the GPU holding its input batch; slices of one hot key are not spread across GPUs.
 
 ## Blocking Operators
 
@@ -719,7 +721,7 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | PROJECTION | Relational | `expression_evaluator::evaluate()` |
 | UNORDERED_STREAMING_LIMIT | Relational | Inline claims, retry-safe slices, early pipeline completion |
 | STREAMING_LIMIT | Relational | Serial slice claims after FULL input barrier |
-| REPLICATE | Relational | `gpu_replicate_impl::plan_slices()` + `materialize()`; one `cudf::gather` per output batch |
+| REPLICATE | Relational | Pipeline source: one slice per task, `gpu_replicate_impl::materialize()`, one `cudf::gather` |
 | ORDER_BY | Sort | `gpu_order_impl::local_order_by()` |
 | TOP_N | Sort | Order + limit |
 | SORT_SAMPLE | Sort | Sample + boundary computation |
@@ -737,6 +739,7 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | BUILD_FILTER | Pipeline | Complete-build Bloom publication; forwards batches unchanged |
 | CONCAT | Pipeline | Partition reassembly |
 | PASSTHROUGH_SINK | Pipeline | UNION arm terminator; forwards batches unpartitioned |
+| REPLICATE_PLAN | Pipeline | `gpu_replicate_impl::plan_slices()`; queues each batch and its slices at REPLICATE |
 | MERGE_TOP_N | Pipeline | Merge per-partition top-N |
 | CTE | CTE | Forward the definition's batches to every CTE_SCAN's parent |
 | RESULT_COLLECTOR | Result | Final result materialization |

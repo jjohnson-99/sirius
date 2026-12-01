@@ -87,7 +87,7 @@ The `ALL` forms lower by counting rows rather than by joining, as Spark does. A 
 2. A `UNION` merges the two tagged inputs.
 3. A `HASH_GROUP_BY` on every column sums each tag into a `BIGINT`: `m - n` for `EXCEPT ALL`, `m` and `n` for `INTERSECT ALL`.
 4. A `PROJECTION` keeps the columns and appends the copy count as a `CASE` expression: `CASE WHEN s > 0 THEN s ELSE 0 END` or `CASE WHEN m < n THEN m ELSE n END`.
-5. `REPLICATE` repeats each row by that count and drops the count column. Its byte target is `concat_batch_bytes`; the final row may take a batch over that target. 0 disables byte accounting. Its row limit is `INT32_MAX`.
+5. `REPLICATE` repeats each row by that count and drops the count column. Its byte target is `concat_batch_bytes`; the final row may take a batch over that target. 0 disables byte accounting. Its row limit is `INT32_MAX`. `insert_gpu_pipeline_operators` later puts a `REPLICATE_PLAN` below it, which plans the slices at the end of the counting pipeline, and `REPLICATE` copies one slice per task in the next.
 
 The builder throws `NotImplementedException`, so the query falls back to CPU, for:
 

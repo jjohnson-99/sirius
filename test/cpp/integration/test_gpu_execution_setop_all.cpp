@@ -193,6 +193,10 @@ TEST_CASE_METHOD(SetOpAllFixture,
   compare_both("SELECT k, v FROM sbig_a", "SELECT k, v FROM sbig_b");
   compare_gpu_vs_cpu(
     "SELECT count(*), sum(k) FROM (SELECT k FROM sbig_a EXCEPT ALL SELECT k FROM sbig_b) t");
+  // A 16 KiB cap cuts each planned batch into many slices, so REPLICATE's claims run from one
+  // queued batch's slices into the next batch's.
+  scoped_sirius_setting const batch_bytes{*con, "concat_batch_bytes", std::uint64_t{16384}};
+  compare_both("SELECT k, v FROM sbig_a", "SELECT k, v FROM sbig_b");
 }
 
 TEST_CASE_METHOD(SetOpAllFixture,
@@ -230,6 +234,30 @@ TEST_CASE_METHOD(SetOpAllFixture,
   compare_gpu_vs_cpu(
     "SELECT k + 1 FROM (SELECT k FROM shot WHERE k = 7 EXCEPT ALL SELECT k FROM sb) t "
     "LIMIT 13 OFFSET 7");
+}
+
+// About 6.4 GB of copies of one key, which one task could not hold before REPLICATE handed its
+// slices to separate tasks. GPU only: DuckDB's CPU plan for this shape runs out of host memory.
+TEST_CASE_METHOD(SetOpAllFixture,
+                 "gpu_execution EXCEPT ALL expands 8e8 copies of one key",
+                 "[.][integration][gpu_execution][setop_all][setop_all_hot_key]")
+{
+  run_ok("CREATE TABLE shot8 AS SELECT 7::BIGINT AS k FROM range(800000000);");
+  run_ok("CHECKPOINT;");
+  run_ok("SET gpu_execution = true;");
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  auto const result = con->Query(
+    "SELECT count(*), min(k), max(k) FROM (SELECT k FROM shot8 EXCEPT ALL "
+    "SELECT k FROM sb) t");
+  auto const after = sirius::test::get_transparent_execution_stats(*con);
+  REQUIRE(result);
+  if (result->HasError()) { UNSCOPED_INFO("query error: " << result->GetError()); }
+  REQUIRE_FALSE(result->HasError());
+  sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
+  REQUIRE(result->RowCount() == 1);
+  CHECK(result->GetValue(0, 0).ToString() == "800000000");
+  CHECK(result->GetValue(1, 0).ToString() == "7");
+  CHECK(result->GetValue(2, 0).ToString() == "7");
 }
 
 TEST_CASE_METHOD(

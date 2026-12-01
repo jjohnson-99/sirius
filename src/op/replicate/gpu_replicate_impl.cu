@@ -17,7 +17,6 @@
 #include "op/replicate/gpu_replicate_impl.hpp"
 #include "sirius/exception.hpp"
 
-#include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
@@ -27,14 +26,15 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/atomic>
 #include <cuda/std/algorithm>
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
+#include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
-#include <thrust/logical.h>
 #include <thrust/pair.h>
 #include <thrust/scan.h>
 #include <thrust/transform.h>
@@ -44,7 +44,8 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
-#include <span>
+#include <optional>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -88,19 +89,81 @@ struct byte_cut {
   }
 };
 
-/// @brief Computes the input row range `[input_begin, input_end)` holding output rows
-/// `[output_begin, output_end)`.
-struct input_rows {
+/// @brief The host values of one slice that @c plan_slices computes on the device.
+struct slice_extent {
+  cudf::size_type input_begin;
+  cudf::size_type input_end;
+  std::int64_t prefix_before;
+  std::int64_t output_bytes;
+};
+
+/// @brief Computes the @c slice_extent of output rows `[output_begin, output_end)`.
+struct extent_of {
   std::int64_t const* row_prefix;
+  std::int64_t const* byte_prefix;  ///< Null when byte accounting is skipped
+  std::int32_t const* bits;
   cudf::size_type rows;
-  __device__ __forceinline__ thrust::pair<cudf::size_type, cudf::size_type> operator()(
-    thrust::pair<std::int64_t, std::int64_t> output_range) const
+
+  /// @brief Bytes of output rows `[0, j)`, for `0 <= j <= S[rows - 1]`.
+  __device__ __forceinline__ std::int64_t bytes_before(std::int64_t j) const
+  {
+    auto const row = static_cast<cudf::size_type>(
+      thrust::upper_bound(thrust::seq, row_prefix, row_prefix + rows, j) - row_prefix);
+    if (row == rows) { return byte_prefix[rows - 1]; }
+    auto const rows_before  = row == 0 ? std::int64_t{0} : row_prefix[row - 1];
+    auto const bytes_before = row == 0 ? std::int64_t{0} : byte_prefix[row - 1];
+    return bytes_before + (j - rows_before) * bytes_of(bits[row]);
+  }
+
+  __device__ __forceinline__ slice_extent
+  operator()(thrust::pair<std::int64_t, std::int64_t> output_range) const
   {
     auto const* end  = row_prefix + rows;
-    auto const first = thrust::upper_bound(thrust::seq, row_prefix, end, output_range.first);
-    auto const last  = thrust::lower_bound(thrust::seq, row_prefix, end, output_range.second);
-    return {static_cast<cudf::size_type>(first - row_prefix),
-            static_cast<cudf::size_type>(last - row_prefix + 1)};
+    auto const first = static_cast<cudf::size_type>(
+      thrust::upper_bound(thrust::seq, row_prefix, end, output_range.first) - row_prefix);
+    auto const last = static_cast<cudf::size_type>(
+      thrust::lower_bound(thrust::seq, row_prefix, end, output_range.second) - row_prefix);
+    return {.input_begin   = first,
+            .input_end     = last + 1,
+            .prefix_before = first == 0 ? std::int64_t{0} : row_prefix[first - 1],
+            .output_bytes  = byte_prefix == nullptr ? std::int64_t{0}
+                                                    : bytes_before(output_range.second) -
+                                                       bytes_before(output_range.first)};
+  }
+};
+
+/// @brief What @c plan_slices reads back after its prefix sums, in one copy.
+struct batch_summary {
+  std::int64_t total_rows;    ///< Copies of all rows
+  std::int64_t total_bytes;   ///< Bytes of all copies; zero when byte accounting is skipped
+  slice_extent whole;         ///< Extent of output rows `[0, total_rows)`
+  std::int32_t has_negative;  ///< Nonzero when a count is negative
+};
+
+/// @brief Sets @c batch_summary::has_negative when count `i` is negative.
+struct flag_negative {
+  std::int64_t const* counts;
+  batch_summary* summary;
+  __device__ __forceinline__ void operator()(cudf::size_type i) const
+  {
+    if (counts[i] < 0) {
+      cuda::atomic_ref<std::int32_t, cuda::thread_scope_device>{summary->has_negative}.store(
+        1, cuda::memory_order_relaxed);
+    }
+  }
+};
+
+/// @brief Fills every field of a @c batch_summary except @c has_negative.
+struct summarize {
+  extent_of extent;
+  batch_summary* summary;
+  __device__ __forceinline__ void operator()(int) const
+  {
+    auto const total_rows = extent.row_prefix[extent.rows - 1];
+    summary->total_rows   = total_rows;
+    summary->total_bytes =
+      extent.byte_prefix == nullptr ? std::int64_t{0} : extent.byte_prefix[extent.rows - 1];
+    summary->whole = extent(thrust::make_pair(std::int64_t{0}, total_rows));
   }
 };
 
@@ -139,15 +202,6 @@ std::vector<T> to_host(rmm::device_uvector<T> const& values, ::cuda::stream_ref 
   return host;
 }
 
-/// @brief Queues a copy of the last of the non-empty device array @p values into @p host.
-void copy_last_async(std::span<std::int64_t const> values,
-                     std::int64_t& host,
-                     ::cuda::stream_ref stream)
-{
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    &host, values.data() + values.size() - 1, sizeof(host), cudaMemcpyDeviceToHost, stream.get()));
-}
-
 //! The caller selects an index width that can represent every interior output
 //! position.
 template <typename Index>
@@ -180,11 +234,24 @@ std::vector<std::int64_t> output_boundary_cuts(std::int64_t const* row_prefix,
 
 }  // namespace
 
-plan plan_slices(cudf::table_view const& data,
-                 cudf::column_view const& counts,
-                 limits const& caps,
-                 ::cuda::stream_ref stream,
-                 rmm::device_async_resource_ref mr)
+void validate(limits const& caps)
+{
+  if (caps.max_rows <= 0 || caps.max_bytes == 0) {
+    throw sirius::internal_exception("REPLICATE: output caps must be positive");
+  }
+}
+
+std::string to_string(limits const& caps)
+{
+  return "max_rows=" + std::to_string(caps.max_rows) +
+         ", max_bytes=" + std::to_string(caps.max_bytes);
+}
+
+std::vector<slice> plan_slices(cudf::table_view const& data,
+                               cudf::column_view const& counts,
+                               limits const& caps,
+                               ::cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr)
 {
   if (!cudf::is_integral_not_bool(counts.type())) {
     throw sirius::internal_exception("REPLICATE: the count column is not an integer column");
@@ -193,18 +260,14 @@ plan plan_slices(cudf::table_view const& data,
     throw sirius::internal_exception(
       "REPLICATE: {} counts for {} rows", counts.size(), data.num_rows());
   }
-  if (caps.max_rows <= 0 || caps.max_bytes == 0) {
-    throw sirius::internal_exception("REPLICATE: output caps must be positive");
-  }
+  validate(caps);
   if (counts.null_count() > 0) {
     throw sirius::internal_exception("REPLICATE: the count column has {} nulls",
                                      counts.null_count());
   }
 
   auto const rows = data.num_rows();
-  auto row_prefix = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT64}, rows, cudf::mask_state::UNALLOCATED, stream, mr);
-  if (rows == 0) { return {std::move(row_prefix), {}}; }
+  if (rows == 0) { return {}; }
 
   std::unique_ptr<cudf::column> widened;
   if (counts.type().id() != cudf::type_id::INT64) {
@@ -214,12 +277,15 @@ plan plan_slices(cudf::table_view const& data,
   auto const* counts64 =
     widened ? widened->view().data<std::int64_t>() : counts.data<std::int64_t>();
   auto const policy = rmm::exec_policy_nosync(stream, mr);
-  if (thrust::any_of(
-        policy, counts64, counts64 + rows, [] __device__(std::int64_t c) { return c < 0; })) {
-    throw sirius::internal_exception("REPLICATE: the count column has a negative value");
-  }
+  rmm::device_uvector<batch_summary> device_summary(1, stream, mr);
+  CUDF_CUDA_TRY(cudaMemsetAsync(device_summary.data(), 0, sizeof(batch_summary), stream.get()));
+  thrust::for_each_n(policy,
+                     thrust::counting_iterator<cudf::size_type>(0),
+                     rows,
+                     flag_negative{counts64, device_summary.data()});
 
-  auto* const row_prefix_data = row_prefix->mutable_view().data<std::int64_t>();
+  rmm::device_uvector<std::int64_t> row_prefix(rows, stream, mr);
+  auto* const row_prefix_data = row_prefix.data();
   thrust::inclusive_scan(policy, counts64, counts64 + rows, row_prefix_data);
   // Every row costs at least one byte, so a one-byte target is a one-row limit.
   auto const limit_bytes =
@@ -233,21 +299,34 @@ plan plan_slices(cudf::table_view const& data,
     thrust::inclusive_scan(policy, copies_bytes_it, copies_bytes_it + rows, byte_prefix.begin());
   }
 
-  std::int64_t total_rows  = 0;
-  std::int64_t total_bytes = 0;
-  copy_last_async({row_prefix_data, static_cast<std::size_t>(rows)}, total_rows, stream);
-  if (limit_bytes) {
-    copy_last_async({byte_prefix.data(), byte_prefix.size()}, total_bytes, stream);
+  extent_of const extent{row_prefix_data, limit_bytes ? byte_prefix.data() : nullptr, bits, rows};
+  thrust::for_each_n(
+    policy, thrust::counting_iterator<int>(0), 1, summarize{extent, device_summary.data()});
+  auto const summary = to_host(device_summary, stream).front();
+  if (summary.has_negative != 0) {
+    throw sirius::internal_exception("REPLICATE: the count column has a negative value");
   }
-  stream.sync();
-  if (total_rows == 0) { return {std::move(row_prefix), {}}; }
+  auto const total_rows  = summary.total_rows;
+  auto const total_bytes = summary.total_bytes;
+  if (total_rows == 0) { return {}; }
 
-  // Cuts are output rows where a new slice starts: each multiple of max_rows, and the first row
-  // starting at or past each multiple of max_bytes. Between two cuts both caps hold.
   // The byte total fits in INT64, so a larger cap acts as INT64_MAX.
   auto const max_bytes = static_cast<std::int64_t>(
     std::min<std::size_t>(caps.max_bytes, std::numeric_limits<std::int64_t>::max()));
   auto const row_limit = caps.max_bytes == 1 ? cudf::size_type{1} : caps.max_rows;
+  // The whole expansion fits in one slice, so skip the cuts.
+  if (total_rows <= row_limit && (!limit_bytes || total_bytes <= max_bytes)) {
+    return {slice{
+      .output_begin  = 0,
+      .output_end    = total_rows,
+      .input_begin   = summary.whole.input_begin,
+      .input_end     = summary.whole.input_end,
+      .prefix_before = summary.whole.prefix_before,
+      .output_bytes  = limit_bytes ? std::optional{summary.whole.output_bytes} : std::nullopt}};
+  }
+
+  // Cuts are output rows where a new slice starts: each multiple of max_rows, and the first row
+  // starting at or past each multiple of max_bytes. Between two cuts both caps hold.
   std::vector<std::int64_t> cuts;
   rmm::device_uvector<std::int64_t> device_byte_cuts(0, stream, mr);
   // Enumerate the smaller space: byte thresholds or interior output-row positions.
@@ -291,12 +370,21 @@ plan plan_slices(cudf::table_view const& data,
   }
 
   if (rows == 1) {
+    // Every copy is of row 0, so the byte total divides evenly.
+    auto const row_bytes = total_bytes / total_rows;
     std::vector<slice> slices;
     slices.reserve(cuts.size() - 1);
     for (std::size_t s = 1; s < cuts.size(); ++s) {
-      slices.push_back({cuts[s - 1], cuts[s], 0, 1});
+      slices.push_back({.output_begin  = cuts[s - 1],
+                        .output_end    = cuts[s],
+                        .input_begin   = 0,
+                        .input_end     = 1,
+                        .prefix_before = 0,
+                        .output_bytes  = limit_bytes
+                                           ? std::optional{(cuts[s] - cuts[s - 1]) * row_bytes}
+                                           : std::nullopt});
     }
-    return {std::move(row_prefix), std::move(slices)};
+    return slices;
   }
 
   auto const slice_count = cuts.size() - 1;
@@ -311,42 +399,56 @@ plan plan_slices(cudf::table_view const& data,
                                 slice_count * sizeof(output_ranges[0]),
                                 cudaMemcpyHostToDevice,
                                 stream.get()));
-  rmm::device_uvector<thrust::pair<cudf::size_type, cudf::size_type>> device_row_ranges(
-    slice_count, stream, mr);
+  rmm::device_uvector<slice_extent> device_extents(slice_count, stream, mr);
   thrust::transform(policy,
                     device_output_ranges.begin(),
                     device_output_ranges.end(),
-                    device_row_ranges.begin(),
-                    input_rows{row_prefix_data, rows});
-  auto const row_ranges = to_host(device_row_ranges, stream);
+                    device_extents.begin(),
+                    extent);
+  auto const extents = to_host(device_extents, stream);
 
   std::vector<slice> slices;
   slices.reserve(slice_count);
   for (std::size_t s = 0; s < slice_count; ++s) {
-    slices.push_back({.output_begin = output_ranges[s].first,
-                      .output_end   = output_ranges[s].second,
-                      .input_begin  = row_ranges[s].first,
-                      .input_end    = row_ranges[s].second});
+    slices.push_back(
+      {.output_begin  = output_ranges[s].first,
+       .output_end    = output_ranges[s].second,
+       .input_begin   = extents[s].input_begin,
+       .input_end     = extents[s].input_end,
+       .prefix_before = extents[s].prefix_before,
+       .output_bytes  = limit_bytes ? std::optional{extents[s].output_bytes} : std::nullopt});
   }
-  return {std::move(row_prefix), std::move(slices)};
+  return slices;
 }
 
 std::unique_ptr<cudf::table> materialize(cudf::table_view const& data,
-                                         plan const& expansion,
+                                         cudf::column_view const& counts,
                                          slice const& part,
                                          ::cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr)
 {
   auto const rows        = static_cast<cudf::size_type>(part.output_end - part.output_begin);
-  auto const* row_prefix = expansion.row_prefix->view().data<std::int64_t>();
+  auto const input_rows  = part.input_end - part.input_begin;
+  auto const part_counts = cudf::slice(counts, {part.input_begin, part.input_end}, stream).front();
+  std::unique_ptr<cudf::column> widened;
+  if (part_counts.type().id() != cudf::type_id::INT64) {
+    widened = cudf::cast(part_counts, cudf::data_type{cudf::type_id::INT64}, stream, mr);
+  }
+  auto const* counts64 =
+    widened ? widened->view().data<std::int64_t>() : part_counts.data<std::int64_t>();
+  auto const policy = rmm::exec_policy_nosync(stream, mr);
+  rmm::device_uvector<std::int64_t> local_prefix(input_rows, stream, mr);
+  thrust::inclusive_scan(policy, counts64, counts64 + input_rows, local_prefix.begin());
   rmm::device_uvector<cudf::size_type> gather_map(rows, stream, mr);
-  // Search the slice's input rows so the map indexes rows_view, including runs split across slices.
-  thrust::upper_bound(rmm::exec_policy_nosync(stream, mr),
-                      row_prefix + part.input_begin,
-                      row_prefix + part.input_end,
-                      thrust::counting_iterator<std::int64_t>(part.output_begin),
-                      thrust::counting_iterator<std::int64_t>(part.output_end),
-                      gather_map.begin());
+  // local_prefix[k] is S[input_begin + k] - prefix_before, so search positions shifted by
+  // prefix_before; the map then indexes rows_view, including runs split across slices.
+  thrust::upper_bound(
+    policy,
+    local_prefix.begin(),
+    local_prefix.end(),
+    thrust::counting_iterator<std::int64_t>(part.output_begin - part.prefix_before),
+    thrust::counting_iterator<std::int64_t>(part.output_end - part.prefix_before),
+    gather_map.begin());
   cudf::column_view const map_view{
     cudf::data_type{cudf::type_id::INT32}, rows, gather_map.data(), nullptr, 0};
   auto const rows_view = cudf::slice(data, {part.input_begin, part.input_end}, stream).front();

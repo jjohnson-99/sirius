@@ -120,6 +120,7 @@ std::string SiriusPhysicalOperatorToString(SiriusPhysicalOperatorType type)
     case SiriusPhysicalOperatorType::REPLICATE: return "REPLICATE";
     case SiriusPhysicalOperatorType::EXCHANGE_SINK: return "EXCHANGE_SINK";
     case SiriusPhysicalOperatorType::EXCHANGE_SOURCE: return "EXCHANGE_SOURCE";
+    case SiriusPhysicalOperatorType::REPLICATE_PLAN: return "REPLICATE_PLAN";
     case SiriusPhysicalOperatorType::INVALID: break;
   }
   return "INVALID";

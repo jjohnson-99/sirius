@@ -68,6 +68,8 @@
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_passthrough_sink.hpp"
 #include "op/sirius_physical_projection.hpp"
+#include "op/sirius_physical_replicate.hpp"
+#include "op/sirius_physical_replicate_plan.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
@@ -1949,6 +1951,22 @@ void wrap_union(sirius::op::sirius_physical_operator& union_op)
   }
 }
 
+//! Insert a `REPLICATE_PLAN` between `REPLICATE` and its child, so the slices are planned at the
+//! end of the pipeline that computes the counts and copied one per task in the next.
+void wrap_replicate(sirius::op::sirius_physical_operator& replicate_op)
+{
+  auto const& limits = replicate_op.Cast<sirius::op::sirius_physical_replicate>().output_limits();
+  wrap_child(replicate_op, 0, [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> child) {
+    auto plan_sink = duckdb::make_uniq<sirius::op::sirius_physical_replicate_plan>(
+      child->types, limits, child->estimated_cardinality);
+    if (child->has_physical_overrides()) {
+      plan_sink->set_physical_types(child->get_physical_types());
+    }
+    plan_sink->children.push_back(std::move(child));
+    return plan_sink;
+  });
+}
+
 //! Post-order recursive walk over the plan tree: children are rewritten before the dispatch on
 //! `slot->type`, so freshly-inserted wrapper subtrees are never re-visited and no node can be
 //! double-wrapped.
@@ -2006,19 +2024,7 @@ void insert_gpu_pipeline_operators_recursive(
     case sirius::op::SiriusPhysicalOperatorType::STREAMING_LIMIT: {
       // Children are fully expanded: global ORDER BY/TOP N now end in their merge operators.
       // An unresolved INSERTION_ORDER leaf is not proof of unordered input.
-      auto const has_inline_replicate = [](sirius::op::sirius_physical_operator const& input) {
-        auto const* current = &input;
-        while (!current->is_source()) {
-          if (current->type == sirius::op::SiriusPhysicalOperatorType::REPLICATE) { return true; }
-          if (current->children.size() != 1) { break; }
-          current = current->children.front().get();
-        }
-        return false;
-      };
-      // REPLICATE can return several batches in one task, including through projection/filter.
-      // The barrier publishes them separately so LIMIT's one-batch claims remain valid.
-      if (slot->children.at(0)->output_order() == sirius::OrderPreservationType::NO_ORDER &&
-          !has_inline_replicate(*slot->children.at(0))) {
+      if (slot->children.at(0)->output_order() == sirius::OrderPreservationType::NO_ORDER) {
         auto& limit      = slot->Cast<sirius::op::sirius_physical_streaming_limit>();
         auto replacement = duckdb::make_uniq<sirius::op::sirius_physical_unordered_streaming_limit>(
           limit.types,
@@ -2046,6 +2052,7 @@ void insert_gpu_pipeline_operators_recursive(
       break;
     }
     case sirius::op::SiriusPhysicalOperatorType::UNION: wrap_union(*slot); break;
+    case sirius::op::SiriusPhysicalOperatorType::REPLICATE: wrap_replicate(*slot); break;
     default: break;
   }
 }

@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -29,6 +28,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 /**
@@ -37,7 +38,9 @@
  * Repeats each row of a table by a count column. @c plan_slices cuts the whole expansion into
  * slices of consecutive output rows before any row is copied, and @c materialize copies one slice.
  * Output row `j` is a copy of input row `i` when `S[i-1] <= j < S[i]`, where `S` is the inclusive
- * prefix sum of the counts. @c materialize reuses that prefix to gather each output slice.
+ * prefix sum of the counts. A slice carries `S` just before its first input row, so @c materialize
+ * rebuilds the rest of `S` from the slice's own counts and needs no device state from @c
+ * plan_slices.
  */
 namespace sirius::op::gpu_replicate_impl {
 
@@ -53,6 +56,18 @@ struct limits {
 };
 
 /**
+ * @brief Checks that both caps in @p caps are positive
+ *
+ * @throws sirius::internal_exception if a cap in @p caps is not positive
+ */
+void validate(limits const& caps);
+
+/**
+ * @brief Formats @p caps as `max_rows=<rows>, max_bytes=<bytes>`
+ */
+std::string to_string(limits const& caps);
+
+/**
  * @brief Output rows `[output_begin, output_end)` of the whole expansion, and the input rows
  *        `[input_begin, input_end)` they copy
  */
@@ -61,15 +76,9 @@ struct slice {
   std::int64_t output_end;      ///< One past the last output row
   cudf::size_type input_begin;  ///< First input row with a copy in the slice
   cudf::size_type input_end;    ///< One past the last input row with a copy in the slice
-};
-
-/**
- * @brief The slices one input table expands into
- */
-struct plan {
-  std::unique_ptr<cudf::column>
-    row_prefix;               ///< Inclusive prefix sum of the counts, one row per input row
-  std::vector<slice> slices;  ///< Non-empty, in order, tiling `[0, S[last])`; empty if no copies
+  std::int64_t prefix_before;   ///< Copies of the input rows before @c input_begin
+  std::optional<std::int64_t> output_bytes;  ///< Estimated bytes of the output rows; empty when
+                                             ///< `limits::max_bytes` is 1 or `SIZE_MAX`
 };
 
 /**
@@ -87,27 +96,29 @@ struct plan {
  * @param counts Copies of each row of @p data
  * @param caps Caps on each slice
  * @param stream CUDA stream for device work and copies
- * @param mr Memory resource for the returned row prefix and temporary device memory
- * @return The row prefix and the slices, in output order
+ * @param mr Memory resource for temporary device memory
+ * @return Non-empty slices in output order, tiling `[0, S[last])`; empty if there are no copies
  */
-plan plan_slices(cudf::table_view const& data,
-                 cudf::column_view const& counts,
-                 limits const& caps,
-                 ::cuda::stream_ref stream,
-                 rmm::device_async_resource_ref mr);
+std::vector<slice> plan_slices(cudf::table_view const& data,
+                               cudf::column_view const& counts,
+                               limits const& caps,
+                               ::cuda::stream_ref stream,
+                               rmm::device_async_resource_ref mr);
 
 /**
  * @brief Copies one slice of an expansion
  *
- * @param data The table @p expansion was planned for
- * @param expansion What @c plan_slices returned for @p data
- * @param part One of @c expansion.slices
+ * Reads only rows `[part.input_begin, part.input_end)` of @p data and @p counts.
+ *
+ * @param data The table @p part was planned for
+ * @param counts The counts @p part was planned with
+ * @param part One of the slices @c plan_slices returned for @p data and @p counts
  * @param stream CUDA stream for device work
  * @param mr Memory resource for the returned table and temporary device memory
  * @return Output rows `[part.output_begin, part.output_end)` of the expansion
  */
 std::unique_ptr<cudf::table> materialize(cudf::table_view const& data,
-                                         plan const& expansion,
+                                         cudf::column_view const& counts,
                                          slice const& part,
                                          ::cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr);

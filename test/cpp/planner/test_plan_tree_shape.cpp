@@ -90,6 +90,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -3981,8 +3982,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 }
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
-                 "limit separates a replicate task's output batches before claiming rows",
-                 "[plan_tree_shape][ordering][isolated_context]")
+                 "limit over a replicate takes the inline unordered limit",
+                 "[plan_tree_shape][ordering][isolated_context][setop_all]")
 {
   for (auto const& projection : {std::string("id"), std::string("id + 1")}) {
     auto plan = generate_sirius_plan(
@@ -3991,12 +3992,68 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
         " FROM (SELECT id FROM big_left EXCEPT ALL SELECT rid FROM small_right) t LIMIT 7");
     INFO(tree_to_string(plan.get()));
     REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::REPLICATE));
-    REQUIRE_FALSE(find_first(plan.get(), SiriusPhysicalOperatorType::UNORDERED_STREAMING_LIMIT));
-    auto* limit = find_first(plan.get(), SiriusPhysicalOperatorType::STREAMING_LIMIT);
+    REQUIRE_FALSE(find_first(plan.get(), SiriusPhysicalOperatorType::STREAMING_LIMIT));
+    auto* limit = find_first(plan.get(), SiriusPhysicalOperatorType::UNORDERED_STREAMING_LIMIT);
     REQUIRE(limit);
     REQUIRE(limit->children.size() == 1);
-    auto* boundary = limit->children.front().get();
-    REQUIRE(boundary->type == SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
-    CHECK(limit->input_barrier_for(*boundary) == sirius::op::MemoryBarrierType::FULL);
+    CHECK(limit->children.front()->type != SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
   }
+}
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "replicate plans its slices in the counting pipeline and copies them in the next",
+                 "[plan_tree_shape][pipeline][isolated_context][setop_all]")
+{
+  std::string const query =
+    "SELECT count(*) FROM (SELECT id FROM big_left EXCEPT ALL SELECT rid FROM small_right) t";
+  sirius::test::scoped_sirius_setting batch_bytes(
+    *con, "concat_batch_bytes", std::uint64_t{1} << 20);
+  auto plan = generate_sirius_plan(*con, query);
+  INFO(tree_to_string(plan.get()));
+  auto* replicate = find_first(plan.get(), SiriusPhysicalOperatorType::REPLICATE);
+  REQUIRE(replicate);
+  REQUIRE(replicate->children.size() == 1);
+  auto* plan_sink = replicate->children.front().get();
+  REQUIRE(plan_sink->type == SiriusPhysicalOperatorType::REPLICATE_PLAN);
+  REQUIRE(plan_sink->types.size() == replicate->types.size() + 1);
+  CHECK(std::equal(replicate->types.begin(), replicate->types.end(), plan_sink->types.begin()));
+  REQUIRE(plan_sink->children.size() == 1);
+  auto const& counts = *plan_sink->children.front();
+  CHECK(counts.type == SiriusPhysicalOperatorType::PROJECTION);
+  CHECK(plan_sink->types == counts.types);
+  CHECK(plan_sink->get_physical_types() == counts.get_physical_types());
+  // REPLICATE_PLAN alone decides the slices, so it must carry REPLICATE's caps.
+  CHECK(plan_sink->params_to_string() == replicate->params_to_string());
+  CHECK(plan_sink->params_to_string().find("max_bytes=1048576") != std::string::npos);
+  CHECK(replicate->is_source());
+  CHECK(plan_sink->is_sink());
+  CHECK(replicate->input_barrier_for(*plan_sink) == sirius::op::MemoryBarrierType::PARTIAL);
+
+  sirius::test::scoped_sirius_setting fusion(*con, "fuse_merge_pipelines", true);
+  sirius::test::with_conversion_result(*con, query, [](auto const& result) {
+    sirius::pipeline::sirius_pipeline const* planning = nullptr;
+    sirius::pipeline::sirius_pipeline const* copying  = nullptr;
+    for (auto const& pipeline : result.scheduled_pipelines) {
+      auto const* sink   = pipeline->get_sink().get();
+      auto const* source = pipeline->get_source().get();
+      if (sink && sink->type == SiriusPhysicalOperatorType::REPLICATE_PLAN) {
+        planning = pipeline.get();
+      }
+      if (source && source->type == SiriusPhysicalOperatorType::REPLICATE) {
+        copying = pipeline.get();
+      }
+    }
+    REQUIRE(planning != nullptr);
+    REQUIRE(copying != nullptr);
+    // The merge that computes the counts stays fused in front of the planning sink.
+    CHECK(planning->get_source()->type == SiriusPhysicalOperatorType::MERGE_GROUP_BY);
+    std::size_t edges = 0;
+    for (auto const& wiring : result.repository_wirings) {
+      if (wiring.dest_pipeline.get() != copying) { continue; }
+      ++edges;
+      CHECK(wiring.source_pipeline.get() == planning);
+      CHECK(wiring.barrier_type == sirius::op::MemoryBarrierType::PARTIAL);
+    }
+    CHECK(edges == 1);
+  });
 }
