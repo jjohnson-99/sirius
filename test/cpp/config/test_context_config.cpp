@@ -561,6 +561,8 @@ TEST_CASE("configuration resolver applies YAML GPU limits", "[context_config][co
     CHECK(config.get_operator_params().max_dynamic_filter_bloom_bytes_per_gpu() ==
           4 * (capacity / 40));
     CHECK(config.get_operator_params().hash_partition_bytes == (32ULL << 20));
+    // Under a cap the REPLICATE floor follows the batch default, not an explicit batch setting.
+    CHECK(config.get_operator_params().replicate_min_slice_bytes == capacity / 40);
   }
   SECTION("oversized byte limits fail resolution with source context")
   {
@@ -589,6 +591,15 @@ TEST_CASE("configuration resolver applies YAML GPU limits", "[context_config][co
       CHECK(gpu_space(config).memory_capacity == static_cast<std::size_t>(total * fraction));
     }
   }
+}
+
+TEST_CASE("operator defaults floor REPLICATE slices at the batch size, up to 256 MiB",
+          "[context_config][config]")
+{
+  constexpr std::uint64_t mib = 1ULL << 20;
+  CHECK(sirius::operator_params::with_batch_size(1024 * mib).replicate_min_slice_bytes ==
+        256 * mib);
+  CHECK(sirius::operator_params::with_batch_size(15 * mib).replicate_min_slice_bytes == 15 * mib);
 }
 
 TEST_CASE("configuration resolver applies memory.disk.allow_gds", "[context_config][config]")

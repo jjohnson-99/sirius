@@ -34,6 +34,7 @@
 #include "op/sirius_physical_union.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
+#include "sirius_context.hpp"
 #include "utils/pipeline_conversion_test_utils.hpp"
 #include "utils/scoped_sirius_setting.hpp"
 #include "utils/scoped_temp_directory.hpp"
@@ -362,20 +363,48 @@ TEST_CASE_METHOD(set_operation_lowering_fixture,
 }
 
 TEST_CASE_METHOD(set_operation_lowering_fixture,
-                 "set_operation - an ALL form caps REPLICATE batches at concat_batch_bytes",
+                 "set_operation - an ALL form caps REPLICATE batches at the larger of "
+                 "concat_batch_bytes and replicate_min_slice_bytes",
                  "[planner][set_operation][isolated_context]")
 {
-  sirius::test::scoped_sirius_setting const bytes{
-    *con, "concat_batch_bytes", std::uint64_t{123456}};
-  auto const plan = lower("SELECT k FROM ia INTERSECT ALL SELECT k FROM ib");
-  REQUIRE(plan->type == SiriusPhysicalOperatorType::REPLICATE);
-  CHECK(plan->Cast<sirius::op::sirius_physical_replicate>().output_limits().max_bytes == 123456);
+  constexpr std::uint64_t mib = std::uint64_t{1} << 20;
+  struct expectation {
+    std::uint64_t floor;
+    std::uint64_t cap;
+    std::uint64_t max_bytes;
+  };
+  for (auto const e : {expectation{0, 123456, 123456},
+                       expectation{mib, 123456, mib},
+                       expectation{mib, 2 * mib, 2 * mib}}) {
+    DYNAMIC_SECTION("floor " << e.floor << ", cap " << e.cap)
+    {
+      sirius::test::scoped_sirius_setting const floor{*con, "replicate_min_slice_bytes", e.floor};
+      sirius::test::scoped_sirius_setting const bytes{*con, "concat_batch_bytes", e.cap};
+      auto const plan = lower("SELECT k FROM ia INTERSECT ALL SELECT k FROM ib");
+      REQUIRE(plan->type == SiriusPhysicalOperatorType::REPLICATE);
+      CHECK(plan->Cast<sirius::op::sirius_physical_replicate>().output_limits().max_bytes ==
+            e.max_bytes);
+    }
+  }
+  SECTION("default floor")
+  {
+    auto const floor = duckdb::session_operator_params(*con->context).replicate_min_slice_bytes;
+    REQUIRE(floor > 123456);
+    sirius::test::scoped_sirius_setting const bytes{
+      *con, "concat_batch_bytes", std::uint64_t{123456}};
+    auto const plan = lower("SELECT k FROM ia INTERSECT ALL SELECT k FROM ib");
+    REQUIRE(plan->type == SiriusPhysicalOperatorType::REPLICATE);
+    CHECK(plan->Cast<sirius::op::sirius_physical_replicate>().output_limits().max_bytes == floor);
+  }
 }
 
 TEST_CASE_METHOD(set_operation_lowering_fixture,
                  "set_operation - concat_batch_bytes = 0 leaves REPLICATE without a byte cap",
                  "[planner][set_operation][isolated_context]")
 {
+  // The floor raises only a nonzero cap.
+  sirius::test::scoped_sirius_setting const floor{
+    *con, "replicate_min_slice_bytes", std::uint64_t{1} << 20};
   sirius::test::scoped_sirius_setting const bytes{*con, "concat_batch_bytes", std::uint64_t{0}};
   auto const plan = lower("SELECT k FROM ia EXCEPT ALL SELECT k FROM ib");
   REQUIRE(plan->type == SiriusPhysicalOperatorType::REPLICATE);

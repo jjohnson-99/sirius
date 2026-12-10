@@ -2934,6 +2934,14 @@ static void SetConcatBatchBytes(ClientContext& context, SetScope scope, Value& p
   SIRIUS_LOG_DEBUG("Updated config CONCAT_BATCH_BYTES to {}", params->concat_batch_bytes);
 }
 
+static void SetReplicateMinSliceBytes(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                      = get_operator_params(context, scope);
+  params->replicate_min_slice_bytes = UBigIntValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config REPLICATE_MIN_SLICE_BYTES to {}",
+                   params->replicate_min_slice_bytes);
+}
+
 static void SetCrossJoinTaskBytes(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto* params                  = get_operator_params(context, scope);
@@ -4017,6 +4025,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::UBIGINT,
                     Value::UBIGINT(operator_defaults.concat_batch_bytes),
                     SetConcatBatchBytes);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "replicate_min_slice_bytes",
+                    "internal test hook for the smallest REPLICATE byte target; 0 turns it off",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(operator_defaults.replicate_min_slice_bytes),
+                    SetReplicateMinSliceBytes);
   add_sirius_option(config,
                     option_visibility::internal,
                     "cross_join_task_bytes",

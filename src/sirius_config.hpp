@@ -31,6 +31,7 @@
 #include <cucascade/memory/net_topology.hpp>
 #include <cucascade/memory/topology_discovery.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -67,6 +68,10 @@ uint64_t derived_default_batch_size();
 constexpr uint64_t DEFAULT_SCAN_TASK_BATCH_SIZE = DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_HASH_PARTITION_BYTES = DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_CONCAT_BATCH_BYTES   = DEFAULT_BATCH_SIZE;
+/// The default operator_params::replicate_min_slice_bytes is min(this, the batch default).
+constexpr uint64_t MAX_DEFAULT_REPLICATE_MIN_SLICE_BYTES = 256ULL * 1024 * 1024;  // 256 MiB
+constexpr uint64_t DEFAULT_REPLICATE_MIN_SLICE_BYTES =
+  std::min(MAX_DEFAULT_REPLICATE_MIN_SLICE_BYTES, DEFAULT_BATCH_SIZE);
 /// 0: SORT_SAMPLE picks its range boundaries from all the input.
 constexpr uint64_t DEFAULT_SORT_SAMPLE_BYTES = 0;
 
@@ -202,7 +207,8 @@ struct operator_params {
   std::int64_t late_materialization_min_value_compressed   = 1;
   codegen::fused_scan_policy fused_scan;
 
-  /// Construct defaults with a shared batch size and 8x BUILD_PROBE budgets.
+  /// Construct defaults with a shared batch size, 8x BUILD_PROBE budgets and a REPLICATE slice
+  /// floor of at most MAX_DEFAULT_REPLICATE_MIN_SLICE_BYTES.
   static operator_params with_batch_size(uint64_t batch_size);
 
   /// Engine-owned query policy. The user-facing setting defaults to enabled, but an unwired
@@ -234,6 +240,10 @@ struct operator_params {
   /// Target output batch size (bytes) for CONCAT and REPLICATE. REPLICATE may exceed the target by
   /// one row.
   uint64_t concat_batch_bytes = config::DEFAULT_CONCAT_BATCH_BYTES;
+
+  /// Smallest nonzero byte target the planner gives REPLICATE, which takes the larger of this and
+  /// concat_batch_bytes. Engine-owned, not a YAML key; 0 turns the floor off.
+  uint64_t replicate_min_slice_bytes = config::DEFAULT_REPLICATE_MIN_SLICE_BYTES;
 
   /// Target output size (bytes) of each cross product task. A pair of input batches whose cross
   /// join is larger is split into tasks over row ranges of the left batch.

@@ -240,8 +240,9 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.expr", o.expression_strategy)("op.regex", o.enable_regex_jit)(
     "op.scan_batch", o.scan_task_batch_size)("op.sort_bytes", o.max_sort_partition_bytes)(
     "op.sort_fraction", o.max_sort_partition_memory_fraction)("op.hash", o.hash_partition_bytes)(
-    "op.concat", o.concat_batch_bytes)("op.cross", o.cross_join_task_bytes)(
-    "op.sample", o.sort_sample_bytes)("op.build_table", o.max_build_hash_table_bytes)(
+    "op.concat", o.concat_batch_bytes)("op.replicate_floor", o.replicate_min_slice_bytes)(
+    "op.cross", o.cross_join_task_bytes)("op.sample", o.sort_sample_bytes)(
+    "op.build_table", o.max_build_hash_table_bytes)(
     "op.resident", o.max_build_probe_resident_bytes)("op.broadcast", o.max_broadcast_join_size)(
     "op.mark", o.mark_join_build_switch_ratio)(
     "op.distinct", o.enable_runtime_distinct_build_probe)("op.df", o.enable_dynamic_filter)(

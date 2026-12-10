@@ -195,6 +195,7 @@ TEST_CASE_METHOD(SetOpAllFixture,
     "SELECT count(*), sum(k) FROM (SELECT k FROM sbig_a EXCEPT ALL SELECT k FROM sbig_b) t");
   // A 16 KiB cap cuts each planned batch into many slices, so REPLICATE's claims run from one
   // queued batch's slices into the next batch's.
+  scoped_sirius_setting const floor{*con, "replicate_min_slice_bytes", std::uint64_t{0}};
   scoped_sirius_setting const batch_bytes{*con, "concat_batch_bytes", std::uint64_t{16384}};
   compare_both("SELECT k, v FROM sbig_a", "SELECT k, v FROM sbig_b");
 }
@@ -224,6 +225,7 @@ TEST_CASE_METHOD(SetOpAllFixture,
     "UNION ALL SELECT i AS k, 'cold' AS v FROM range(1000) t(i);");
   run_ok("CHECKPOINT;");
   // About 15 MB of copies against a 1 MiB cap: REPLICATE emits the hot key in many batches.
+  scoped_sirius_setting const floor{*con, "replicate_min_slice_bytes", std::uint64_t{0}};
   scoped_sirius_setting const batch_bytes{*con, "concat_batch_bytes", std::uint64_t{1} << 20};
   compare_gpu_vs_cpu(
     "SELECT k, v, count(*) FROM (SELECT k, v FROM shot EXCEPT ALL SELECT k, v FROM sb) t "

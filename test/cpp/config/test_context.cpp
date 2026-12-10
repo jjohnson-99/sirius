@@ -383,6 +383,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "dense_count_join_max_bytes") == 0);
     REQUIRE(setting_count(con, "dense_count_join_memory_fraction") == 0);
     REQUIRE(setting_count(con, "concat_batch_bytes") == 0);
+    REQUIRE(setting_count(con, "replicate_min_slice_bytes") == 0);
     REQUIRE(setting_count(con, "cross_join_task_bytes") == 0);
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 0);
     REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 0);
@@ -459,6 +460,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "dense_count_join_max_bytes") == 0);
     REQUIRE(setting_count(con, "dense_count_join_memory_fraction") == 0);
     REQUIRE(setting_count(con, "concat_batch_bytes") == 0);
+    REQUIRE(setting_count(con, "replicate_min_slice_bytes") == 0);
     REQUIRE(setting_count(con, "cross_join_task_bytes") == 0);
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 0);
     REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 0);
@@ -487,6 +489,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "dense_count_join_max_bytes") == 1);
     REQUIRE(setting_count(con, "dense_count_join_memory_fraction") == 1);
     REQUIRE(setting_count(con, "concat_batch_bytes") == 1);
+    REQUIRE(setting_count(con, "replicate_min_slice_bytes") == 1);
     REQUIRE(setting_count(con, "cross_join_task_bytes") == 1);
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 1);
     REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 1);
@@ -550,6 +553,13 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(result != nullptr);
     REQUIRE_FALSE(result->HasError());
     result = con.Query("RESET dense_count_join_max_bytes");
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    // 0 turns the REPLICATE slice floor off rather than being rejected.
+    result = con.Query("SET replicate_min_slice_bytes = 0");
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    result = con.Query("RESET replicate_min_slice_bytes");
     REQUIRE(result != nullptr);
     REQUIRE_FALSE(result->HasError());
     result = con.Query("SET dense_count_join_memory_fraction = 0.25");
@@ -1161,6 +1171,7 @@ void require_shared_operator_defaults(const sirius::operator_params& params, uin
   REQUIRE(params.scan_task_batch_size == batch);
   REQUIRE(params.hash_partition_bytes == batch);
   REQUIRE(params.concat_batch_bytes == batch);
+  REQUIRE(params.replicate_min_slice_bytes == std::min<uint64_t>(256ULL << 20, batch));
   REQUIRE(params.cross_join_task_bytes == batch);
   REQUIRE(params.sort_sample_bytes == 0);
   REQUIRE(params.max_build_hash_table_bytes == 8 * batch);

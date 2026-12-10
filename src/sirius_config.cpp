@@ -133,6 +133,8 @@ operator_params operator_params::with_batch_size(uint64_t batch_size)
   for (const auto& setting : batch_settings) {
     result.*setting.member = batch_size * setting.multiplier;
   }
+  result.replicate_min_slice_bytes =
+    std::min(config::MAX_DEFAULT_REPLICATE_MIN_SLICE_BYTES, batch_size);
   return result;
 }
 
@@ -1104,6 +1106,7 @@ try {
       settings._operator_params.*setting.member = defaults.*setting.member;
     }
   }
+  settings._operator_params.replicate_min_slice_bytes = defaults.replicate_min_slice_bytes;
   // Derive the index budget from the startup partition size, preserving YAML tuning.
   // The former payload limit was 2x partitions; 4-byte rows need a 4x larger index estimate
   // (16 bytes/row). The independent resident budget remains batch-derived.

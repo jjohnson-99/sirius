@@ -4213,6 +4213,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 {
   std::string const query =
     "SELECT count(*) FROM (SELECT id FROM big_left EXCEPT ALL SELECT rid FROM small_right) t";
+  sirius::test::scoped_sirius_setting floor(*con, "replicate_min_slice_bytes", std::uint64_t{0});
   sirius::test::scoped_sirius_setting batch_bytes(
     *con, "concat_batch_bytes", std::uint64_t{1} << 20);
   auto plan = generate_sirius_plan(*con, query);

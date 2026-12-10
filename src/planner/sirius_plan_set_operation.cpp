@@ -36,6 +36,7 @@
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -413,9 +414,11 @@ sirius_physical_plan_generator::plan_except_intersect(duckdb::LogicalSetOperatio
     }
     auto const key_types = sirius::from_duckdb_vec(op.types);
     // concat_batch_bytes = 0 leaves batches whole, as in CONCAT: no byte cap, only the row cap.
-    auto const max_bytes = op_params.concat_batch_bytes == 0
-                             ? std::numeric_limits<std::size_t>::max()
-                             : op_params.concat_batch_bytes;
+    // A nonzero cap is raised to replicate_min_slice_bytes, so a small cap can't make tiny slices.
+    auto const max_bytes =
+      op_params.concat_batch_bytes == 0
+        ? std::numeric_limits<std::size_t>::max()
+        : std::max(op_params.concat_batch_bytes, op_params.replicate_min_slice_bytes);
     return plan_set_operation_all(
       op.type,
       std::move(arms),
