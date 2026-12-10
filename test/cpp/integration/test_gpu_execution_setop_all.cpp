@@ -24,6 +24,7 @@
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/pinned_table_guard.hpp>
+#include <utils/pipeline_conversion_test_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -32,6 +33,8 @@
 
 namespace {
 
+using sirius::op::SiriusPhysicalOperatorType;
+using sirius::test::plan_operator_params;
 using sirius::test::scoped_sirius_setting;
 
 // `sa` and `sb` hold the multiplicities of every relation between m and n, NULL keys included. By
@@ -197,6 +200,10 @@ TEST_CASE_METHOD(SetOpAllFixture,
   // queued batch's slices into the next batch's.
   scoped_sirius_setting const floor{*con, "replicate_min_slice_bytes", std::uint64_t{0}};
   scoped_sirius_setting const batch_bytes{*con, "concat_batch_bytes", std::uint64_t{16384}};
+  CHECK_THAT(plan_operator_params(*con,
+                                  "SELECT k, v FROM sbig_a EXCEPT ALL SELECT k, v FROM sbig_b",
+                                  SiriusPhysicalOperatorType::REPLICATE),
+             Catch::Matchers::ContainsSubstring("max_bytes=16384"));
   compare_both("SELECT k, v FROM sbig_a", "SELECT k, v FROM sbig_b");
 }
 
@@ -227,6 +234,10 @@ TEST_CASE_METHOD(SetOpAllFixture,
   // About 15 MB of copies against a 1 MiB cap: REPLICATE emits the hot key in many batches.
   scoped_sirius_setting const floor{*con, "replicate_min_slice_bytes", std::uint64_t{0}};
   scoped_sirius_setting const batch_bytes{*con, "concat_batch_bytes", std::uint64_t{1} << 20};
+  CHECK_THAT(plan_operator_params(*con,
+                                  "SELECT k, v FROM shot EXCEPT ALL SELECT k, v FROM sb",
+                                  SiriusPhysicalOperatorType::REPLICATE),
+             Catch::Matchers::ContainsSubstring("max_bytes=1048576"));
   compare_gpu_vs_cpu(
     "SELECT k, v, count(*) FROM (SELECT k, v FROM shot EXCEPT ALL SELECT k, v FROM sb) t "
     "GROUP BY k, v");

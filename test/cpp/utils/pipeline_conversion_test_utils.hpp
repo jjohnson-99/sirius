@@ -97,6 +97,12 @@ std::string convert_query_to_dump(duckdb::Connection& con, const std::string& qu
 //! (`dump_pipeline_schedule_raw`); comparing two calls is the schedule-determinism check.
 std::string convert_query_to_raw_schedule(duckdb::Connection& con, const std::string& query);
 
+//! `params_to_string()` of the first operator of type `type`, depth first, in the converted Sirius
+//! plan for `query`; empty when the plan has none.
+std::string plan_operator_params(duckdb::Connection& con,
+                                 const std::string& query,
+                                 op::SiriusPhysicalOperatorType type);
+
 //! Like `convert_query_to_dump`, but hands the raw `pipeline_conversion_result` to `consume`
 //! while the plan tree and meta-pipelines are still alive; the result must not escape
 //! `consume`. Lets tests inspect the real schedule order, which the dump sorts away.

@@ -24,6 +24,7 @@
  */
 
 #include "utils/gpu_execution_fixture.hpp"
+#include "utils/pipeline_conversion_test_utils.hpp"
 #include "utils/transparent_execution_test_utils.hpp"
 
 #include <catch.hpp>
@@ -446,5 +447,10 @@ TEST_CASE_METHOD(DictionaryCarrierFixture,
     *con, "replicate_min_slice_bytes", std::uint64_t{0}};
   sirius::test::scoped_sirius_setting const batch_bytes{
     *con, "concat_batch_bytes", std::uint64_t{16384}};
+  CHECK_THAT(sirius::test::plan_operator_params(
+               *con,
+               "SELECT low FROM t EXCEPT ALL SELECT low FROM t WHERE x % 3 = 0",
+               sirius::op::SiriusPhysicalOperatorType::REPLICATE),
+             Catch::Matchers::ContainsSubstring("max_bytes=16384"));
   compare();
 }

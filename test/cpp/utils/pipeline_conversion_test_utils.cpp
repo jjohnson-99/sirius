@@ -397,6 +397,37 @@ std::string convert_query_to_raw_schedule(duckdb::Connection& con, const std::st
   return dump;
 }
 
+namespace {
+
+op::sirius_physical_operator const* find_first_of_type(op::sirius_physical_operator const& op,
+                                                       op::SiriusPhysicalOperatorType type)
+{
+  if (op.type == type) { return &op; }
+  for (auto const& child : op.children) {
+    if (auto const* found = find_first_of_type(*child, type)) { return found; }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+std::string plan_operator_params(duckdb::Connection& con,
+                                 const std::string& query,
+                                 op::SiriusPhysicalOperatorType type)
+{
+  std::string params;
+  with_converted_plan(
+    con,
+    query,
+    [](op::sirius_physical_operator const&) {},
+    [&](op::sirius_physical_operator const& root, pipeline::pipeline_conversion_result&) {
+      if (auto const* found = find_first_of_type(root, type)) {
+        params = found->params_to_string();
+      }
+    });
+  return params;
+}
+
 std::filesystem::path tpch_queries_dir()
 {
 #ifdef SIRIUS_PROJECT_ROOT

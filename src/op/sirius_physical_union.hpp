@@ -76,7 +76,7 @@ class sirius_physical_union : public sirius_physical_operator {
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 
-  //! True: every port is an arm, drained as its batches arrive.
+  //! True: every port is an arm, and arms are drained in turn.
   [[nodiscard]] bool streams_partial_input(std::string_view /*port_id*/) const override
   {
     return true;
