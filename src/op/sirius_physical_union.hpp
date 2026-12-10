@@ -76,6 +76,12 @@ class sirius_physical_union : public sirius_physical_operator {
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 
+  //! True: every port is an arm, drained as its batches arrive.
+  [[nodiscard]] bool streams_partial_input(std::string_view /*port_id*/) const override
+  {
+    return true;
+  }
+
   //! Drains one arm at a time, nominating each arm's producer at most once.
   std::optional<task_creation_hint> get_next_task_hint() override;
   std::unique_ptr<operator_data> get_next_task_input_data() override;

@@ -280,6 +280,11 @@ MemoryBarrierType sirius_physical_operator::input_barrier_for(
            : MemoryBarrierType::FULL;
 }
 
+bool sirius_physical_operator::streams_partial_input(std::string_view /*port_id*/) const
+{
+  return false;
+}
+
 //===--------------------------------------------------------------------===//
 // Pipeline Construction
 //===--------------------------------------------------------------------===//

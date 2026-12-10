@@ -14,11 +14,13 @@
  * limitations under the License.
  */
 
+#include "helper/type_conversions.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <catch.hpp>
 #include <cucascade/data/data_repository_manager.hpp>
 #include <op/sirius_physical_operator.hpp>
+#include <op/sirius_physical_replicate.hpp>
 #include <pipeline/repository_wiring.hpp>
 #include <pipeline/sirius_pipeline.hpp>
 
@@ -240,6 +242,12 @@ class finishable_pipeline : public sirius_pipeline {
   bool finished = false;
 };
 
+//! A consumer that reads every PARTIAL input as its batches arrive, as UNION reads its arms.
+class partial_streaming_operator : public sirius::op::test_physical_operator {
+ public:
+  bool streams_partial_input(std::string_view /*port_id*/) const override { return true; }
+};
+
 }  // namespace
 
 TEST_CASE("spill order puts the repositories whose consumer runs latest first",
@@ -386,7 +394,7 @@ TEST_CASE("spill order gates a consumer on every producer until it creates a tas
       other, join_probe, join_build, probe_concat, build_concat, probe_partition, build_partition});
 }
 
-TEST_CASE("spill order does not gate streaming inputs or UNION arms",
+TEST_CASE("spill order does not gate streaming inputs or PARTIAL inputs their consumer streams",
           "[repository_wiring][materializer]")
 {
   wiring_test_env env;
@@ -394,9 +402,8 @@ TEST_CASE("spill order does not gate streaming inputs or UNION arms",
   std::vector<std::shared_ptr<finishable_pipeline>> p;
   std::vector<sirius::op::test_physical_operator> sinks(7);
   sirius::op::test_physical_operator other_op;
-  sirius::op::test_physical_operator union_op;
+  partial_streaming_operator union_op;
   sirius::op::test_physical_operator stream_op;
-  union_op.type = sirius::op::SiriusPhysicalOperatorType::UNION;
   std::vector<sirius::exec::queue_priority> const priorities = {0, 3, 1, 2, 4, 5, 6};
   for (size_t i = 0; i < sinks.size(); ++i) {
     auto pipeline = std::make_shared<finishable_pipeline>(env.build_ctx);
@@ -428,4 +435,52 @@ TEST_CASE("spill order does not gate streaming inputs or UNION arms",
   auto repos   = mgr.get_repositories();
   order(repos);
   CHECK(repos == std::vector<cucascade::shared_data_repository*>{other, stream, arm_1, arm_0});
+}
+
+TEST_CASE("spill order does not gate REPLICATE on its planning sink",
+          "[repository_wiring][materializer][replicate]")
+{
+  wiring_test_env env;
+  cucascade::shared_data_repository_manager mgr;
+  std::vector<std::shared_ptr<finishable_pipeline>> p;
+  std::vector<sirius::op::test_physical_operator> sinks(6);
+  sinks[0].type = sirius::op::SiriusPhysicalOperatorType::REPLICATE_PLAN;
+  sirius::op::sirius_physical_replicate replicate(
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+    {.max_rows = 1, .max_bytes = 1},
+    /*estimated_cardinality=*/0);
+  sirius::op::test_physical_operator gated_op;
+  sirius::op::test_physical_operator stream_op;
+  // The planning sink runs after the gated producer, so a gated REPLICATE would rank first.
+  std::vector<sirius::exec::queue_priority> const priorities = {5, 6, 3, 4, 1, 2};
+  for (size_t i = 0; i < sinks.size(); ++i) {
+    auto pipeline = std::make_shared<finishable_pipeline>(env.build_ctx);
+    sirius_pipeline_build_state build_state;
+    build_state.set_pipeline_sink(*pipeline, &sinks[i], /*pipeline_idx=*/0);
+    if (i == 1) { build_state.add_pipeline_operator(*pipeline, replicate); }
+    if (i == 3) { build_state.add_pipeline_operator(*pipeline, gated_op); }
+    if (i == 5) { build_state.add_pipeline_operator(*pipeline, stream_op); }
+    pipeline->set_pipeline_id(i);
+    pipeline->set_priority(priorities[i]);
+    p.push_back(pipeline);
+    env.pipelines.push_back(pipeline);
+  }
+  // 0 REPLICATE_PLAN -> 1 REPLICATE (PARTIAL); 2 producer -> 3 consumer (FULL); 4 -> 5 (PIPELINE).
+  std::vector<repository_wiring> wirings = {
+    {std::string_view{"default"}, replicate.input_barrier_for(sinks[0]), &sinks[0], p[0], p[1]},
+    {std::string_view{"default"}, MemoryBarrierType::FULL, &sinks[2], p[2], p[3]},
+    {std::string_view{"default"}, MemoryBarrierType::PIPELINE, &sinks[4], p[4], p[5]},
+  };
+  REQUIRE(wirings[0].barrier_type == MemoryBarrierType::PARTIAL);
+  env.assign_ids();
+  materialize_repository_wiring(wirings, mgr);
+  auto order = sirius::pipeline::make_spill_order(wirings, mgr);
+
+  auto* planned = replicate.get_port("default")->repo;
+  auto* gated   = gated_op.get_port("default")->repo;
+  auto* stream  = stream_op.get_port("default")->repo;
+  auto repos    = mgr.get_repositories();
+  order(repos);
+  // Before REPLICATE creates a task its input ranks as in use, below the gated input.
+  CHECK(repos == std::vector<cucascade::shared_data_repository*>{gated, stream, planned});
 }

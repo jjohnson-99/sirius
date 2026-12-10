@@ -137,6 +137,14 @@ class sirius_physical_replicate : public sirius_physical_operator {
     sirius_physical_operator const& producer) const override;
 
   /**
+   * @brief True: the one port's batches are claimed slice by slice as they are queued
+   */
+  [[nodiscard]] bool streams_partial_input(std::string_view /*port_id*/) const override
+  {
+    return true;
+  }
+
+  /**
    * @brief Claims the next slice of the oldest queued batch
    *
    * @throws sirius::internal_exception if a queued batch is missing from the input port, or the

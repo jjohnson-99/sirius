@@ -128,11 +128,11 @@ std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill
     auto [it, inserted] = consumer_index.try_emplace(wiring.dest_pipeline.get(), consumers.size());
     if (inserted) { consumers.push_back({wiring.dest_pipeline, {}}); }
     auto const& dest_op = destination_operator(wiring);
-    // A PIPELINE input is consumed as it arrives, and a UNION drains its arms in turn, so neither
-    // waits for its producer to finish.
+    // A PIPELINE input is consumed as it arrives, and so is a PARTIAL input its consumer declares
+    // it streams, so neither waits for its producer to finish.
     auto const streams = wiring.barrier_type == op::MemoryBarrierType::PIPELINE ||
                          (wiring.barrier_type == op::MemoryBarrierType::PARTIAL &&
-                          dest_op.type == op::SiriusPhysicalOperatorType::UNION);
+                          dest_op.streams_partial_input(wiring.port_id));
     if (!streams) {
       consumers[it->second].gates.push_back(
         {wiring.source_pipeline,

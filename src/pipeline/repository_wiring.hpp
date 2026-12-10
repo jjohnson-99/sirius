@@ -76,8 +76,9 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
 //! consumer without a task ranks at the latest scheduler priority among its unfinished
 //! producers (see `task_creator::compute_pipeline_priorities`; lower runs first), or -1 if there
 //! are none. FULL and PARTIAL ports count, since the planner feeds a join through PARTIAL CONCAT
-//! ports. PIPELINE ports, which are consumed as data arrives, and a UNION's PARTIAL arms, which
-//! it drains in turn, do not. A join whose inputs have not been produced yet thus spills before
+//! ports. PIPELINE ports, which are consumed as data arrives, and PARTIAL inputs their consumer
+//! streams (`sirius_physical_operator::streams_partial_input`: a UNION's arms, REPLICATE's
+//! planned batches), do not. A join whose inputs have not been produced yet thus spills before
 //! the input of a pipeline whose only producer is about to finish. The rank follows the dispatch
 //! order, not task durations, so it only approximates when the consumer actually runs. Ties, and
 //! repositories not created from @p wirings (rank -1), go in descending `(operator_id, port_id)`,

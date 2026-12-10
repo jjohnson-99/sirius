@@ -3897,6 +3897,9 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
             e.fold_build);
       CHECK(plan->input_barrier_for(*plan->children[0]) == sirius::op::MemoryBarrierType::PARTIAL);
       CHECK(plan->input_barrier_for(*plan->children[1]) == sirius::op::MemoryBarrierType::PARTIAL);
+      // The join starts once a CONCAT partition is complete, so the spill order gates it.
+      CHECK_FALSE(plan->streams_partial_input(plan->input_port_for(*plan->children[0])));
+      CHECK_FALSE(plan->streams_partial_input(plan->input_port_for(*plan->children[1])));
     }
   }
 }
@@ -3975,6 +3978,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     for (auto& child : union_op->children) {
       REQUIRE(child->type == SiriusPhysicalOperatorType::PASSTHROUGH_SINK);
       CHECK(child->types == union_op->types);
+      CHECK(union_op->streams_partial_input(union_op->input_port_for(*child)));
     }
   };
 
@@ -4236,6 +4240,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   CHECK(replicate->is_source());
   CHECK(plan_sink->is_sink());
   CHECK(replicate->input_barrier_for(*plan_sink) == sirius::op::MemoryBarrierType::PARTIAL);
+  CHECK(replicate->streams_partial_input("default"));
 
   sirius::test::scoped_sirius_setting fusion(*con, "fuse_merge_pipelines", true);
   sirius::test::with_conversion_result(*con, query, [](auto const& result) {

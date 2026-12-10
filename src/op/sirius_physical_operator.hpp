@@ -744,6 +744,15 @@ class sirius_physical_operator {
   [[nodiscard]] virtual MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const;
 
+  /**
+   * @brief Return whether this operator reads a PARTIAL input on @p port_id as its batches arrive;
+   * the default is false
+   *
+   * False means the operator starts once a partition is complete. `pipeline::make_spill_order` does
+   * not gate a consumer on the producer of an input it streams.
+   */
+  [[nodiscard]] virtual bool streams_partial_input(std::string_view port_id) const;
+
  public:
   // Operator interface
 
