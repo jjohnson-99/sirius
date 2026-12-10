@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -420,4 +421,30 @@ TEST_CASE_METHOD(DictionaryCarrierFixture,
   compare_all("t");
   auto const after = sirius::test::get_compressed_materialization_stats(*con);
   CHECK(after.scan_dictionary_carriers > before.scan_dictionary_carriers);
+}
+
+TEST_CASE_METHOD(DictionaryCarrierFixture,
+                 "dictionary carrier - EXCEPT ALL and INTERSECT ALL over a carried column",
+                 "[integration][gpu_execution][dictionary_carrier][setop_all]")
+{
+  CHECK(carried_dictionaries("SELECT low FROM t EXCEPT ALL SELECT low FROM t WHERE x % 3 = 0") ==
+        1);
+  run_ok("SET enable_duckdb_fallback = false;");
+  auto const compare = [&] {
+    compare_gpu_vs_cpu(
+      "SELECT low, count(*) FROM (SELECT low FROM t EXCEPT ALL SELECT low FROM t WHERE x % 3 = 0) "
+      "q GROUP BY low");
+    compare_gpu_vs_cpu(
+      "SELECT low, nullable, count(*) FROM (SELECT low, nullable FROM t INTERSECT ALL SELECT low, "
+      "nullable FROM t WHERE x % 2 = 0) q GROUP BY ALL");
+  };
+  compare();
+  pin_compressed("gpu");
+  compare();
+  // A 16 KiB cap makes REPLICATE_PLAN cut each batch by bytes into several slices.
+  sirius::test::scoped_sirius_setting const floor{
+    *con, "replicate_min_slice_bytes", std::uint64_t{0}};
+  sirius::test::scoped_sirius_setting const batch_bytes{
+    *con, "concat_batch_bytes", std::uint64_t{16384}};
+  compare();
 }
