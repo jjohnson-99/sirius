@@ -255,9 +255,9 @@ TEST_CASE_METHOD(SetOpAllFixture,
   REQUIRE_FALSE(result->HasError());
   sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
   REQUIRE(result->RowCount() == 1);
-  CHECK(result->GetValue(0, 0).ToString() == "800000000");
-  CHECK(result->GetValue(1, 0).ToString() == "7");
-  CHECK(result->GetValue(2, 0).ToString() == "7");
+  CHECK(result->Collection().GetValue(0, 0).ToString() == "800000000");
+  CHECK(result->Collection().GetValue(1, 0).ToString() == "7");
+  CHECK(result->Collection().GetValue(2, 0).ToString() == "7");
 }
 
 TEST_CASE_METHOD(
