@@ -3035,6 +3035,25 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                      "Unsupported expression in aggregate (falling back to CPU): create_sort_key");
   }
 
+  // An unordered any_value decodes to a FILTERed first, so it takes first's refusals.
+  SECTION("an unordered any_value is refused where a FILTERed FIRST is")
+  {
+    require_rejected("SELECT any_value(val) FROM big_left",
+                     "first() with a FILTER clause and no GROUP BY");
+    require_rejected("SELECT id, any_value(val) FROM big_left GROUP BY ROLLUP (id)",
+                     "grouped FIRST is not supported over several grouping sets");
+  }
+
+  // Testing a volatile value for NULL would evaluate it twice, so the decode leaves it alone, and
+  // no translation exists for any_value. error() translates, so only the decode refuses this.
+  SECTION("an any_value over a volatile value is not decoded")
+  {
+    require_rejected(
+      "SELECT id % 2 AS g, any_value(CASE WHEN val < id THEN error('val below id') ELSE val END) "
+      "FROM big_left GROUP BY id % 2",
+      "Unsupported expression in aggregate (falling back to CPU): any_value(");
+  }
+
   SECTION("an ungrouped ordered FIRST is refused")
   {
     // The ungrouped operator takes the first row of each batch, which no ORDER BY steers.
@@ -3710,9 +3729,10 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 }
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
-                 "plan tree shape - an unordered any_value is a MIN",
+                 "plan tree shape - an unordered any_value is an eligible FIRST with no order",
                  "[plan_tree_shape][isolated_context][row_selector]")
 {
+  // Two MINs would take each value from its own row. The mask is val IS NOT NULL AND val > 3.
   auto plan = generate_sirius_plan(
     *con,
     "SELECT id % 2 AS g, any_value(val) FILTER (WHERE val > 3) FROM big_left GROUP BY id % 2");
@@ -3720,9 +3740,11 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   auto* hgb = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY);
   REQUIRE(hgb != nullptr);
   auto const& local = hgb->Cast<sirius::op::sirius_physical_grouped_aggregate>();
-  CHECK_FALSE(local.has_first());
-  CHECK(local.cudf_aggregates ==
-        std::vector<cudf::aggregation::Kind>{cudf::aggregation::Kind::MIN});
+  CHECK(local.cudf_aggregates.empty());
+  auto const block = sirius::op::make_carried_block_layout(local.aggregate_slots);
+  REQUIRE(block.selectors.size() == 1);
+  CHECK(block.selectors[0].order.empty());
+  CHECK(block.selectors[0].eligibility_position.has_value());
 }
 
 TEST_CASE_METHOD(
@@ -3730,7 +3752,7 @@ TEST_CASE_METHOD(
   "plan tree shape - a collated unordered any_value is an eligible FIRST with no order",
   "[plan_tree_shape][isolated_context][row_selector]")
 {
-  // MIN would rank a collated input by its collation key, which any_value never needs.
+  // The collation changes nothing: any_value never compares its input.
   auto plan =
     generate_sirius_plan(*con, "SELECT pk, any_value(pname COLLATE NOCASE) FROM parts GROUP BY pk");
   INFO(tree_to_string(plan.get()));

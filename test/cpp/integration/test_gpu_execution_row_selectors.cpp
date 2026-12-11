@@ -58,6 +58,11 @@ class RowSelectorFixture : public sirius::test::GpuExecutionFixture {
     run_ok(
       "INSERT INTO sel_tie VALUES (1, 1, 1, 10), (1, 1, 5, 20), (1, 2, 9, 30), "
       "(2, NULL, 6, 60), (2, 3, 2, 40), (2, 3, 8, 50);");
+    // In every group the smallest `a` and the smallest `b` sit on different rows.
+    run_ok("CREATE TABLE sel_pair (k INTEGER, a INTEGER, b INTEGER);");
+    run_ok(
+      "INSERT INTO sel_pair VALUES (1, 10, 1), (1, 1, 10), (2, 5, 6), (2, 6, 5), (3, 2, 9), "
+      "(3, 9, 2), (3, 4, 4);");
     run_ok("CREATE TABLE sel_mode (k INTEGER, x VARCHAR);");
     run_ok(
       "INSERT INTO sel_mode VALUES (1, 'a'), (1, 'b'), (1, 'b'), (2, 'c'), (2, 'c'), (2, 'c'), "
@@ -252,8 +257,16 @@ TEST_CASE_METHOD(RowSelectorFixture,
       "FROM sel GROUP BY k");
   }
 
-  // MIN would rank a collated value by lower(s), but any_value takes any non-NULL one. Each (k, w)
-  // group is one row.
+  // DuckDB takes each value from the first row it reads, so with no NULL the values share a row.
+  // The join keeps a group only when its (a, b) is one of its rows.
+  SECTION("unordered over several values with no NULL reads one row")
+  {
+    compare_gpu_vs_cpu(
+      "SELECT count(*) FROM (SELECT k, any_value(a) AS a, any_value(b) AS b FROM sel_pair "
+      "GROUP BY k) r JOIN sel_pair s ON s.k = r.k AND s.a = r.a AND s.b = r.b");
+  }
+
+  // Each (k, w) group is one row.
   SECTION("unordered over a collated VARCHAR")
   {
     compare_gpu_vs_cpu(
@@ -271,6 +284,10 @@ TEST_CASE_METHOD(RowSelectorBulkFixture,
   sirius::test::scoped_sirius_setting partitions{*con, "hash_partition_bytes", std::uint64_t{1000}};
   compare_gpu_vs_cpu(
     "SELECT k, first(v ORDER BY t), first(w ORDER BY u DESC) FROM sel_big GROUP BY k");
+  // `v` rises with the row and `u` does not, so two MINs would pick different rows. Counts 1000.
+  compare_gpu_vs_cpu(
+    "SELECT count(*) FROM (SELECT k, any_value(v) AS v, any_value(u) AS u FROM sel_big "
+    "WHERE v IS NOT NULL GROUP BY k) r JOIN sel_big s ON s.k = r.k AND s.v = r.v AND s.u = r.u");
   compare_gpu_vs_cpu(
     "SELECT k, first(w ORDER BY t) FILTER (WHERE p), sum(u) FILTER (WHERE p) FROM sel_big GROUP BY "
     "k");

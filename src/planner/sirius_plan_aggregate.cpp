@@ -52,7 +52,6 @@
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
-#include "planner/aggregate_binding.hpp"
 #include "planner/decimal_sum_input_bounds.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
@@ -485,22 +484,6 @@ decoded_first decode_any_value(duckdb::BoundAggregateExpression& aggregate)
   return decoded;
 }
 
-// Binds min(v) [FILTER p] in place of any_value(v) [FILTER p]. Both return a non-NULL v of the
-// group, so either answer is right. Returns null when min would order v by a collation key, as it
-// does for a collated VARCHAR.
-duckdb::unique_ptr<duckdb::Expression> any_value_as_min(
-  duckdb::ClientContext& context, duckdb::BoundAggregateExpression const& aggregate)
-{
-  auto const& value  = *aggregate.GetChildren()[0];
-  auto const& filter = aggregate.GetFilter();
-  auto min           = bind_builtin_aggregate(
-    context, "min", value.GetReturnType(), value.Copy(), filter ? filter->Copy() : nullptr);
-  if (min->GetChildren().size() != 1) { return nullptr; }
-  min->SetAlias(aggregate.GetAlias());
-  min->SetQueryLocation(aggregate.GetQueryLocation());
-  return min;
-}
-
 // Binds first(v) with @p decoded's ORDER BY and its FILTER terms AND-ed with the aggregate's own
 // FILTER, keeping the aggregate's alias and query location. Moves v and that FILTER out.
 duckdb::unique_ptr<duckdb::Expression> bind_first(duckdb::ClientContext& context,
@@ -531,11 +514,11 @@ duckdb::unique_ptr<duckdb::Expression> bind_first(duckdb::ClientContext& context
 }
 
 // Rebuilds a selector function f(v, t) [ORDER BY o] [FILTER p] as first(v ORDER BY t, o) FILTER
-// (its NULL checks [AND p]), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any
-// other any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND
-// p]). Other expressions, an exported state, an unordered any_value over a nested v, and f or any
-// other any_value over an input the FILTER would test for NULL that is volatile or nested, are left
-// alone.
+// (its NULL checks [AND p]), and any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o])
+// FILTER (v IS NOT NULL [AND p]). Without an ORDER BY that first takes one eligible row per group,
+// the same row for every unordered any_value over values with no NULL, as DuckDB's do. Other
+// expressions, an exported state, and f or any_value over an input the FILTER would test for NULL
+// that is volatile or nested, are left alone.
 void decode_row_selector(duckdb::ClientContext& context,
                          duckdb::unique_ptr<duckdb::Expression>& expression)
 {
@@ -546,13 +529,6 @@ void decode_row_selector(duckdb::ClientContext& context,
   if ((function == nullptr && !any_value) ||
       aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
     return;
-  }
-  if (any_value && !has_order_by(aggregate)) {
-    if (children[0]->GetReturnType().IsNested()) { return; }
-    if (auto min = any_value_as_min(context, aggregate)) {
-      expression = std::move(min);
-      return;
-    }
   }
   bool const skips_null_value = function == nullptr || function->skips_null_value;
   if ((skips_null_value && !can_test_for_null(*children[0])) ||
@@ -1401,8 +1377,8 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
 
   // A FIRST's ORDER BY and FILTER run only grouped.
   std::string const counts_as_first =
-    "; an ordered last(), an ordered or collated any_value(), arg_min(), arg_max() and their "
-    "aliases, mode(), and a collated min() or max() count as first(): ";
+    "; an ordered last(), any_value(), arg_min(), arg_max() and their aliases, mode(), and a "
+    "collated min() or max() count as first(): ";
   for (auto const& expression : op.expressions) {
     auto const& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
     if (!is_first(aggregate)) { continue; }
