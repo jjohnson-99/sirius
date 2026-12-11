@@ -90,14 +90,6 @@ bool is_wide_integer_sum(sirius::aggregate_id id, sirius::logical_type const& in
   }
 }
 
-grouped_aggregate_layout::grouped_aggregate_layout(std::size_t num_keys,
-                                                   std::size_t num_partials,
-                                                   std::span<aggregate_slot const> slots)
-  : grouped_aggregate_layout(
-      num_keys, num_partials, make_carried_block_layout(slots).source_columns.size())
-{
-}
-
 bool grouped_aggregate_layout::matches_output(std::span<aggregate_slot const> slots) const noexcept
 {
   std::size_t plain_count = 0;

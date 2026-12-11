@@ -246,10 +246,6 @@ class grouped_aggregate_layout {
   {
   }
 
-  grouped_aggregate_layout(std::size_t num_keys,
-                           std::size_t num_partials,
-                           std::span<aggregate_slot const> slots);
-
   [[nodiscard]] std::size_t num_keys() const noexcept { return _num_keys; }
   [[nodiscard]] std::size_t num_partials() const noexcept { return _num_partials; }
   [[nodiscard]] std::size_t num_carried() const noexcept { return _num_carried; }

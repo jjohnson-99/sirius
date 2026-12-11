@@ -125,7 +125,8 @@ sirius_physical_grouped_aggregate_merge::sirius_physical_grouped_aggregate_merge
     has_avg(has_avg),
     has_count_distinct(has_count_distinct),
     cudf_aggregate_is_wide_integer_sum(
-      wide_integer_sum_mask(this->aggregate_slots, this->cudf_aggregates.size()))
+      wide_integer_sum_mask(this->aggregate_slots, this->cudf_aggregates.size())),
+    carried_layout(make_carried_block_layout(this->aggregate_slots))
 {
 }
 
@@ -176,6 +177,7 @@ sirius_physical_grouped_aggregate_merge::sirius_physical_grouped_aggregate_merge
   has_count_distinct                = cudf_defs.has_count_distinct;
   cudf_aggregate_is_wide_integer_sum =
     wide_integer_sum_mask(aggregate_slots, cudf_aggregates.size());
+  carried_layout = make_carried_block_layout(aggregate_slots);
 }
 
 partition_strategy sirius_physical_grouped_aggregate_merge::get_partition_strategy(
@@ -299,16 +301,15 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
       require_decimal128_partial_sums_in_range(
         partials, stream, input_batches[0].get_memory_space()->get_default_allocator());
     }
-    merged =
-      gpu_merge_impl::merge_grouped_aggregate(input_batches,
-                                              num_group_cols,
-                                              cudf_aggregates,
-                                              static_cast<int>(layout.num_carried()),
-                                              make_carried_block_layout(aggregate_slots).selectors,
-                                              stream,
-                                              *input_batches[0].get_memory_space(),
-                                              batch_telemetry(),
-                                              cudf_aggregate_is_wide_integer_sum);
+    merged = gpu_merge_impl::merge_grouped_aggregate(input_batches,
+                                                     num_group_cols,
+                                                     cudf_aggregates,
+                                                     static_cast<int>(layout.num_carried()),
+                                                     carried_layout.selectors,
+                                                     stream,
+                                                     *input_batches[0].get_memory_space(),
+                                                     batch_telemetry(),
+                                                     cudf_aggregate_is_wide_integer_sum);
   }
 
   // If no post-processing needed, return merged result directly
