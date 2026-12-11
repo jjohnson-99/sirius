@@ -19,6 +19,7 @@
 #include "log/logging.hpp"
 
 #include <cudf/aggregation.hpp>
+#include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/replace.hpp>
@@ -89,28 +90,60 @@ void require_valid_selectors(std::span<carried_selector const> selectors,
   if (std::ranges::find(covered, false) != covered.end()) { fail("leave a position unfilled"); }
 }
 
-carried_selector_request append_carried_selector_request(
+namespace {
+
+/// Each row's rank under an order, and the row at each rank. Without an order the ranks are the
+/// row positions and there is no permutation.
+struct row_ranking {
+  std::shared_ptr<cudf::column const> ranks;
+  std::shared_ptr<cudf::column const> permutation;
+};
+
+row_ranking rank_rows(cudf::table_view carried,
+                      carried_row_order const& order,
+                      ::cuda::stream_ref stream,
+                      rmm::device_async_resource_ref mr)
+{
+  auto row_positions = cudf::sequence(
+    carried.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
+  if (order.empty()) { return {std::move(row_positions), nullptr}; }
+  std::shared_ptr<cudf::column const> permutation = cudf::sorted_order(
+    carried.select(order.key_positions), order.column_order, order.null_precedence, stream, mr);
+  // rank[permutation[i]] = i: every row's sorted position, a permutation of the row positions.
+  cudf::table_view const positions{{row_positions->view()}};
+  auto ranks =
+    std::move(cudf::scatter(positions, permutation->view(), positions, stream, mr)->release()[0]);
+  return {std::move(ranks), std::move(permutation)};
+}
+
+/// Whether @p lhs and @p rhs rank the rows of @p carried alike: the same directions and NULL
+/// placements over key columns that view the same data.
+bool ranks_alike(cudf::table_view carried,
+                 carried_row_order const& lhs,
+                 carried_row_order const& rhs)
+{
+  return lhs.column_order == rhs.column_order && lhs.null_precedence == rhs.null_precedence &&
+         std::ranges::equal(
+           lhs.key_positions, rhs.key_positions, [&](cudf::size_type left, cudf::size_type right) {
+             return cudf::detail::is_shallow_equivalent(carried.column(left),
+                                                        carried.column(right));
+           });
+}
+
+/// Appends @p selector's MIN request over @p ranking's ranks, masked by its eligibility column.
+carried_selector_request append_ranked_request(
   std::vector<cudf::groupby::aggregation_request>& requests,
   cudf::table_view carried,
   carried_selector const& selector,
+  row_ranking ranking,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
-  auto const& order  = selector.order;
-  auto row_positions = cudf::sequence(
-    carried.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
   carried_selector_request selector_request{};
-  if (order.empty()) {
-    selector_request.values = std::move(row_positions);
-  } else {
-    selector_request.permutation = cudf::sorted_order(
-      carried.select(order.key_positions), order.column_order, order.null_precedence, stream, mr);
-    // rank[permutation[i]] = i: every row's sorted position, a permutation of the row positions.
-    cudf::table_view const positions{{row_positions->view()}};
-    selector_request.values = std::move(
-      cudf::scatter(positions, selector_request.permutation->view(), positions, stream, mr)
-        ->release()[0]);
-  }
+  selector_request.ranks         = std::move(ranking.ranks);
+  selector_request.permutation   = std::move(ranking.permutation);
+  cudf::bitmask_type const* mask = nullptr;
+  cudf::size_type null_count     = 0;
   if (selector.eligibility_position) {
     auto const eligible = carried.column(*selector.eligibility_position);
     if (eligible.type().id() != cudf::type_id::BOOL8) {
@@ -119,15 +152,35 @@ carried_selector_request append_carried_selector_request(
                     *selector.eligibility_position));
     }
     // FALSE and NULL both clear the bit, so MIN passes over every row FILTER would drop.
-    auto [mask, null_count] = cudf::bools_to_mask(eligible, stream, mr);
-    selector_request.values->set_null_mask(std::move(*mask), null_count);
+    auto [bits, count]        = cudf::bools_to_mask(eligible, stream, mr);
+    selector_request.eligible = std::move(bits);
+    mask       = static_cast<cudf::bitmask_type const*>(selector_request.eligible->data());
+    null_count = count;
   }
+  // A view, so selectors that share the ranks each mask them without a copy. Both buffers it reads
+  // are held by pointer, so moving the request leaves it valid.
+  auto const ranks = selector_request.ranks->view();
+  selector_request.values =
+    cudf::column_view{ranks.type(), ranks.size(), ranks.head(), mask, null_count, ranks.offset()};
   cudf::groupby::aggregation_request request;
-  request.values = selector_request.values->view();
+  request.values = selector_request.values;
   request.aggregations.push_back(cudf::make_min_aggregation<cudf::groupby_aggregation>());
   selector_request.request_idx = requests.size();
   requests.push_back(std::move(request));
   return selector_request;
+}
+
+}  // namespace
+
+carried_selector_request append_carried_selector_request(
+  std::vector<cudf::groupby::aggregation_request>& requests,
+  cudf::table_view carried,
+  carried_selector const& selector,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  return append_ranked_request(
+    requests, carried, selector, rank_rows(carried, selector.order, stream, mr), stream, mr);
 }
 
 namespace {
@@ -190,9 +243,17 @@ std::vector<carried_selector_request> append_carried_selector_requests(
 {
   std::vector<carried_selector_request> selector_requests;
   selector_requests.reserve(selectors.size());
-  for (auto const& selector : selectors) {
+  for (std::size_t index = 0; index < selectors.size(); ++index) {
+    auto const& selector = selectors[index];
+    row_ranking ranking;
+    for (std::size_t earlier = 0; earlier < index && !ranking.ranks; ++earlier) {
+      if (ranks_alike(carried, selectors[earlier].order, selector.order)) {
+        ranking = {selector_requests[earlier].ranks, selector_requests[earlier].permutation};
+      }
+    }
+    if (!ranking.ranks) { ranking = rank_rows(carried, selector.order, stream, mr); }
     selector_requests.push_back(
-      append_carried_selector_request(requests, carried, selector, stream, mr));
+      append_ranked_request(requests, carried, selector, std::move(ranking), stream, mr));
   }
   return selector_requests;
 }

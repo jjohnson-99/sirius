@@ -230,6 +230,17 @@ TEST_CASE_METHOD(RowSelectorFixture,
   compare_gpu_vs_cpu("SELECT k, mode(x) FROM sel_mode GROUP BY k");
 }
 
+// Three orders over one key column, each differing from the next in one modifier: NULL placement
+// (first two) or direction (last two). Neither pair may share a sort.
+TEST_CASE_METHOD(RowSelectorFixture,
+                 "gpu_execution FIRSTs over one key column that differ in one modifier",
+                 "[integration][gpu_execution][aggregate][row_selector]")
+{
+  compare_gpu_vs_cpu(
+    "SELECT k, first(v ORDER BY t NULLS FIRST), first(w ORDER BY t NULLS LAST), "
+    "first(u ORDER BY t DESC NULLS LAST) FROM sel GROUP BY k");
+}
+
 // A LIST value is carried through the selector's gather like any other column.
 TEST_CASE_METHOD(RowSelectorFixture,
                  "gpu_execution NULL-keeping selectors over a LIST run on the GPU",
@@ -293,6 +304,10 @@ TEST_CASE_METHOD(RowSelectorBulkFixture,
     "k");
   compare_gpu_vs_cpu(
     "SELECT k, arg_min(v, t), arg_min_null(v, t), max_by(w, u) FROM sel_big GROUP BY k");
+  // Three selectors ranked by `t` with different NULL checks: one local sort, three masks.
+  compare_gpu_vs_cpu(
+    "SELECT k, arg_max(v, t), arg_max(w, t) FILTER (WHERE p), arg_max(u, t) FROM sel_big "
+    "GROUP BY k");
   // last() ranks a partial with no eligible row, whose key is NULL, first: a merge that ignored the
   // carried mask would keep it for k % 10 = 0.
   compare_gpu_vs_cpu(
@@ -301,6 +316,11 @@ TEST_CASE_METHOD(RowSelectorBulkFixture,
   // With no request, a lone FILTERed FIRST must not keep an arbitrary partial, which is NULL for
   // most keys. Each k has one row with w >= 1999000.
   compare_gpu_vs_cpu("SELECT k, first(w) FILTER (WHERE w >= 1999000) FROM sel_big GROUP BY k");
+  // Two unordered FIRSTs with different FILTERs share the merge's row positions and mask them
+  // apart. Each k has one eligible row for each, in the first and last scan batches.
+  compare_gpu_vs_cpu(
+    "SELECT k, first(w) FILTER (WHERE w >= 1999000), first(u) FILTER (WHERE w < 1000) FROM "
+    "sel_big GROUP BY k");
   // NULLIFY gathers of VARCHAR, DECIMAL and DATE columns through the merge.
   compare_gpu_vs_cpu(
     "SELECT k, last(s ORDER BY t) FILTER (WHERE p), arg_min(d, t), max_by(dt, u) FROM sel_typed "

@@ -1657,6 +1657,56 @@ TEST_CASE("Eligible selector skips ineligible rows and nulls a group with none",
   CHECK(eligibility.null_count() == 1);
 }
 
+TEST_CASE("Selectors that rank the rows alike share one sort and keep their own eligibility",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  // Columns [k, v, t, p, w, q, t2]. Under t key 0's rows run 1, 0, and under t2 0, 1. Selector 0
+  // keeps v where p holds: 10 and 13. Selector 1 keeps w where q holds, so key 0 picks by its own
+  // key and key 1 has no eligible row: 21 under t, 20 under t2. Ranking t2's selector by t
+  // gives 21.
+  auto* mem_space   = get_shared_mem_space();
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = mem_space->get_default_allocator();
+  auto input        = make_selector_batch({{std::vector<int64_t>{0, 0, 1, 1}},
+                                           {std::vector<int64_t>{10, 11, 12, 13}},
+                                           {std::vector<int64_t>{3, 1, 4, 2}},
+                                           {std::vector<bool>{true, false, true, true}},
+                                           {std::vector<int64_t>{20, 21, 22, 23}},
+                                           {std::vector<bool>{true, true, false, false}},
+                                           {std::vector<int64_t>{1, 3, 2, 4}}},
+                                   *mem_space);
+  std::vector<carried_selector> const selectors{
+    {.positions = {0, 1, 2}, .order = ascending_order(1), .eligibility_position = 2},
+    {.positions = {3, 4, 5}, .order = ascending_order(4), .eligibility_position = 5}};
+
+  // Selector 1's key is input column 2 again, as at the local stage, or the copy t2, as at the
+  // merge, where each selector's keys are its own gathered columns.
+  bool const same_column = GENERATE(true, false);
+  CAPTURE(same_column);
+  std::vector<int> const sources{1, 2, 3, 4, same_column ? 2 : 6, 5};
+
+  auto const input_view = sirius::get_cudf_table_view(*input);
+  std::vector<cudf::groupby::aggregation_request> requests;
+  auto const selector_requests = sirius::op::detail::append_carried_selector_requests(
+    requests,
+    input_view.select(std::vector<cudf::size_type>(sources.begin(), sources.end())),
+    selectors,
+    stream,
+    mr);
+  REQUIRE(selector_requests.size() == 2);
+  CHECK((selector_requests[0].permutation == selector_requests[1].permutation) == same_column);
+  CHECK(selector_requests[0].values.null_count() == 1);
+  CHECK(selector_requests[1].values.null_count() == 2);
+
+  auto ro_batch = input->to_read_only();
+  auto output   = gpu_aggregate_impl::local_grouped_aggregate(
+    ro_batch, {0}, {}, {}, {}, sources, selectors, stream, *mem_space);
+  CHECK(nullable_value_by_key(*output, 1) ==
+        std::map<int64_t, std::optional<int64_t>>{{0, 10}, {1, 13}});
+  CHECK(nullable_value_by_key(*output, 4) ==
+        std::map<int64_t, std::optional<int64_t>>{{0, same_column ? 21 : 20}, {1, std::nullopt}});
+}
+
 TEST_CASE("Eligible selector tells FALSE and NULL eligibility apart from NULL and NaN keys",
           "[operator][merge_grouped_agg][row_selector]")
 {
@@ -1791,6 +1841,46 @@ TEST_CASE("Two selectors pick their own rows through the merge",
   REQUIRE(view.num_rows() == 1);
   CHECK(std::vector<int64_t>{actual[1][0], actual[2][0], actual[3][0], actual[4][0]} ==
         std::vector<int64_t>{2, 30, 3, 9});
+}
+
+TEST_CASE("Merge selectors with equal orders keep their own keys and eligibility",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  // Partials [k, v, t, e1, w, t2, e2], one key. Each selector's key is its own column, as after a
+  // local stage. Selector 0 may take partials 2 and 3 and ranks 2 first by t: v = 2. Selector 1
+  // may take 1 and 3 and ranks 3 first by t2: w = 30. Ranking selector 1 by t gives 10, and
+  // masking it with e1 gives 20.
+  auto* mem_space = get_shared_mem_space();
+  using row       = std::tuple<int64_t, int64_t, bool, int64_t, int64_t, bool>;
+  std::vector<std::shared_ptr<data_batch>> partials;
+  for (auto const& [v, t, e1, w, t2, e2] : std::vector<row>{
+         {1, 1, false, 10, 3, true}, {2, 2, true, 20, 1, false}, {3, 3, true, 30, 2, true}}) {
+    partials.push_back(make_selector_batch({{std::vector<int64_t>{0}},
+                                            {std::vector<int64_t>{v}},
+                                            {std::vector<int64_t>{t}},
+                                            {std::vector<bool>{e1}},
+                                            {std::vector<int64_t>{w}},
+                                            {std::vector<int64_t>{t2}},
+                                            {std::vector<bool>{e2}}},
+                                           *mem_space));
+  }
+  std::vector<read_only_data_batch> ro_batches;
+  for (auto& batch : partials) {
+    ro_batches.push_back(batch->to_read_only());
+  }
+  std::vector<carried_selector> const selectors{
+    {.positions = {0, 1, 2}, .order = ascending_order(1), .eligibility_position = 2},
+    {.positions = {3, 4, 5}, .order = ascending_order(4), .eligibility_position = 5}};
+  auto output = gpu_merge_impl::merge_grouped_aggregate(ro_batches,
+                                                        1,
+                                                        {},
+                                                        /*num_carried=*/6,
+                                                        selectors,
+                                                        cudf::get_default_stream(),
+                                                        *mem_space);
+  ro_batches.clear();
+  CHECK(nullable_value_by_key(*output, 1) == std::map<int64_t, std::optional<int64_t>>{{0, 2}});
+  CHECK(nullable_value_by_key(*output, 4) == std::map<int64_t, std::optional<int64_t>>{{0, 30}});
 }
 
 TEST_CASE("Grouped aggregate refuses selectors that do not partition the carried columns",

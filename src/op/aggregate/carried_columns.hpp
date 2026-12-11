@@ -29,7 +29,10 @@
  * selector.
  */
 
+#include "cudf/bitmask_buffer.hpp"
+
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_view.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -124,13 +127,16 @@ void require_valid_selectors(std::span<carried_selector const> selectors,
 /**
  * @brief The values of the request that picks each group's carried row, and its identity
  *
- * Keep this value alive until the groupby has consumed the request's borrowed values and
- * `gather_carried_columns` has read `permutation`. An ineligible row's value is NULL.
+ * Keep this value alive until the groupby has consumed `values` and `gather_carried_columns` has
+ * read `permutation`. Requests whose selectors rank the rows alike share `ranks` and
+ * `permutation`, and each masks the ranks with its own eligibility.
  */
 struct carried_selector_request {
-  std::unique_ptr<cudf::column> values;       ///< Row positions, or each row's rank under the order
-  std::unique_ptr<cudf::column> permutation;  ///< Row at each sorted position, null when unordered
-  std::size_t request_idx;                    ///< Index of the appended request
+  std::shared_ptr<cudf::column const> ranks;  ///< Row positions, or each row's rank under the order
+  std::shared_ptr<cudf::column const> permutation;  ///< Row at each sorted position, null unordered
+  std::unique_ptr<bitmask_buffer> eligible;         ///< Clears ineligible rows of `ranks`, or null
+  cudf::column_view values;  ///< `ranks` under `eligible`: an ineligible row's value is NULL
+  std::size_t request_idx;   ///< Index of the appended request
 };
 
 /**
@@ -196,7 +202,12 @@ struct carried_selector_request {
 [[nodiscard]] bool keeps_any_row(std::span<carried_selector const> selectors) noexcept;
 
 /**
- * @brief Appends one request per selector to @p requests, through `append_carried_selector_request`
+ * @brief Appends one request per selector to @p requests, as `append_carried_selector_request` does
+ *
+ * Selectors whose orders have the same directions and NULL placements over key columns that view
+ * the same data rank the rows alike, so they share one sort and one set of ranks. At the local
+ * stage two selectors' keys over one input column do. At the merge each selector's keys are its own
+ * gathered copies, so none share.
  *
  * @param requests The groupby's requests
  * @param carried The carried columns, in the row order of the groupby input
