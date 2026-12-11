@@ -17,6 +17,7 @@
 #include "core_functions/aggregate/distributive_functions.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -251,6 +252,34 @@ bool is_builtin_overload(duckdb::FunctionSignature const& signature,
   });
 }
 
+// Whether @p aggregate was bound from DuckDB's own overload of @p name. The system catalog's entry
+// must hold the definition, which a same-named function from another schema does not, and its
+// signature must be one of @p builtins', which a new-signature overload in a replaced entry does
+// not have. A function bound from a catalog entry keeps that entry's overload as its definition.
+//
+// An entry replaced whole (REPLACE, or DROP and CREATE) with a same-signature overload still
+// passes, and its aggregate then runs with DuckDB's semantics. Only its callbacks tell it apart,
+// and they cannot be compared here: the loadable extension links its own copy of DuckDB's core
+// functions, so DuckDB's callbacks sit at other addresses in it than in the host, and every
+// selector would fall back. The aggregate translator trusts every aggregate's name the same way,
+// so that check belongs there, for all of them.
+bool is_builtin_definition(duckdb::ClientContext& context,
+                           duckdb::BoundAggregateExpression const& aggregate,
+                           char const* name,
+                           duckdb::AggregateFunctionSet const& builtins)
+{
+  auto const& definition = aggregate.Function().GetDefinition();
+  auto& catalog          = duckdb::Catalog::GetSystemCatalog(context);
+  auto const entry       = catalog.GetEntry<duckdb::AggregateFunctionCatalogEntry>(
+    context,
+    duckdb::QualifiedName(catalog.GetName(), DEFAULT_SCHEMA, name),
+    duckdb::OnEntryNotFound::RETURN_NULL);
+  return entry &&
+         std::ranges::find(entry->functions.functions, definition) !=
+           entry->functions.functions.end() &&
+         is_builtin_overload(definition->GetSignature(), builtins);
+}
+
 using builtin_set = duckdb::AggregateFunctionSet const& (*)();
 
 template <class FUNCTION>
@@ -261,58 +290,91 @@ duckdb::AggregateFunctionSet const& builtin_overloads()
 }
 
 // f(v, t) that returns v from the row with the smallest t, or the largest when `reverse`, and so
-// decodes to an ordered FIRST. DuckDB names each alias's binding after the alias.
+// decodes to an ordered FIRST. DuckDB names each alias's binding after the alias, and catalogs each
+// alias as an entry of its own.
 struct selector_function {
-  std::string_view name;
+  char const* name;
   bool reverse;           // True for the max forms, which rank t descending
   bool skips_null_value;  // A row whose v is NULL is never chosen
   builtin_set overloads;  // DuckDB's own overloads of the function
-  builtin_set collated;   // min or max when DuckDB binds it as this function over a collation key
+  char const* collated;   // min or max when DuckDB binds it as this function over a collation key
+  builtin_set collated_overloads;  // DuckDB's own overloads of `collated`
 };
 
 constexpr std::array<selector_function, 8> selector_functions{{
-  {"arg_min", false, true, builtin_overloads<duckdb::ArgMinFun>, builtin_overloads<duckdb::MinFun>},
-  {"argmin", false, true, builtin_overloads<duckdb::ArgMinFun>, nullptr},
-  {"min_by", false, true, builtin_overloads<duckdb::ArgMinFun>, nullptr},
-  {"arg_max", true, true, builtin_overloads<duckdb::ArgMaxFun>, builtin_overloads<duckdb::MaxFun>},
-  {"argmax", true, true, builtin_overloads<duckdb::ArgMaxFun>, nullptr},
-  {"max_by", true, true, builtin_overloads<duckdb::ArgMaxFun>, nullptr},
-  {"arg_min_null", false, false, builtin_overloads<duckdb::ArgMinNullFun>, nullptr},
-  {"arg_max_null", true, false, builtin_overloads<duckdb::ArgMaxNullFun>, nullptr},
+  {"arg_min",
+   false,
+   true,
+   builtin_overloads<duckdb::ArgMinFun>,
+   "min",
+   builtin_overloads<duckdb::MinFun>},
+  {"argmin", false, true, builtin_overloads<duckdb::ArgMinFun>, nullptr, nullptr},
+  {"min_by", false, true, builtin_overloads<duckdb::ArgMinFun>, nullptr, nullptr},
+  {"arg_max",
+   true,
+   true,
+   builtin_overloads<duckdb::ArgMaxFun>,
+   "max",
+   builtin_overloads<duckdb::MaxFun>},
+  {"argmax", true, true, builtin_overloads<duckdb::ArgMaxFun>, nullptr, nullptr},
+  {"max_by", true, true, builtin_overloads<duckdb::ArgMaxFun>, nullptr, nullptr},
+  {"arg_min_null", false, false, builtin_overloads<duckdb::ArgMinNullFun>, nullptr, nullptr},
+  {"arg_max_null", true, false, builtin_overloads<duckdb::ArgMaxNullFun>, nullptr, nullptr},
 }};
 
 // The two-argument form of a selector function, which DuckDB also produces from first, last and
-// any_value under an ORDER BY. Matched by name and by DuckDB's own overloads.
-selector_function const* find_selector_function(duckdb::BoundAggregateExpression const& aggregate)
+// any_value under an ORDER BY. Matched by name and by DuckDB's own catalog overloads.
+selector_function const* find_selector_function(duckdb::ClientContext& context,
+                                                duckdb::BoundAggregateExpression const& aggregate)
 {
   if (aggregate.GetChildren().size() != 2) { return nullptr; }
   auto const& name = aggregate.Function().GetName().GetIdentifierName();
   auto const found = std::ranges::find_if(
-    selector_functions, [&](selector_function const& function) { return function.name == name; });
+    selector_functions,
+    [&](selector_function const& function) { return std::string_view{function.name} == name; });
   if (found == selector_functions.end()) { return nullptr; }
-  auto const& signature = aggregate.Function().GetDefinition()->GetSignature();
-  // Only a collated bind pairs two children with min's or max's one-parameter definition.
-  bool const builtin = is_builtin_overload(signature, found->overloads()) ||
-                       (found->collated && signature.GetParameterCount() == 1 &&
-                        is_builtin_overload(signature, found->collated()));
+  // A collated min or max keeps its own definition under the selector's name, and only that bind
+  // pairs two children with a one-parameter definition.
+  bool const collated_bind =
+    found->collated &&
+    aggregate.Function().GetDefinition()->GetSignature().GetParameterCount() == 1;
+  // A collated bind takes its implementation from an unqualified arg_min or arg_max lookup, which
+  // a function earlier on the search path can shadow, so its catalog and schema are checked too.
+  auto const& bound = aggregate.Function();
+  bool const builtin =
+    collated_bind
+      ? is_builtin_definition(context, aggregate, found->collated, found->collated_overloads()) &&
+          bound.GetCatalogName() == duckdb::Identifier::SystemCatalog() &&
+          bound.GetSchemaName() == duckdb::Identifier::DefaultSchema()
+      : is_builtin_definition(context, aggregate, found->name, found->overloads());
   return builtin ? &*found : nullptr;
 }
 
-bool is_any_value(duckdb::BoundAggregateExpression const& aggregate)
+bool is_any_value(duckdb::ClientContext& context, duckdb::BoundAggregateExpression const& aggregate)
 {
   return aggregate.Function().GetName().GetIdentifierName() == "any_value" &&
-         is_builtin_overload(aggregate.Function().GetDefinition()->GetSignature(),
-                             builtin_overloads<duckdb::AnyValueFun>());
+         is_builtin_definition(
+           context, aggregate, "any_value", builtin_overloads<duckdb::AnyValueFun>());
 }
 
-// DuckDB's create_sort_key(k1, 'm1', ...) with every modifier a non-NULL constant.
-bool is_decodable_sort_key(duckdb::Expression const& expression)
+// DuckDB's create_sort_key(k1, 'm1', ...) with every modifier a non-NULL constant. As with the
+// selector functions, the definition must be the system entry's own: nothing translates
+// create_sort_key, so the decode is the only reader of what it means.
+bool is_decodable_sort_key(duckdb::ClientContext& context, duckdb::Expression const& expression)
 {
   if (expression.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION) { return false; }
-  auto const& sort_key = expression.Cast<duckdb::BoundFunctionExpression>();
-  auto const& terms    = sort_key.GetChildren();
-  if (sort_key.Function().GetName().GetIdentifierName() != "create_sort_key" ||
-      !sort_key.Function().GetDefinition()->GetSignature().IsSameOverload(
+  auto const& sort_key   = expression.Cast<duckdb::BoundFunctionExpression>();
+  auto const& terms      = sort_key.GetChildren();
+  auto const& definition = sort_key.Function().GetDefinition();
+  auto& catalog          = duckdb::Catalog::GetSystemCatalog(context);
+  auto const entry       = catalog.GetEntry<duckdb::ScalarFunctionCatalogEntry>(
+    context,
+    duckdb::QualifiedName(catalog.GetName(), DEFAULT_SCHEMA, "create_sort_key"),
+    duckdb::OnEntryNotFound::RETURN_NULL);
+  if (sort_key.Function().GetName().GetIdentifierName() != "create_sort_key" || !entry ||
+      std::ranges::find(entry->functions.functions, definition) ==
+        entry->functions.functions.end() ||
+      !definition->GetSignature().IsSameOverload(
         duckdb::CreateSortKeyFun::GetFunction().GetSignature()) ||
       terms.empty() || terms.size() % 2 != 0) {
     return false;
@@ -344,7 +406,7 @@ std::size_t count_references(duckdb::Expression const& expression, duckdb::idx_t
 // arg_min(v, #i). When only such aggregates read #i, puts the sort key back inline over key
 // columns: #i becomes the first key, the others are appended, and a key already projected elsewhere
 // reads that column.
-void inline_shared_sort_keys(duckdb::LogicalAggregate& op)
+void inline_shared_sort_keys(duckdb::ClientContext& context, duckdb::LogicalAggregate& op)
 {
   if (op.children[0]->type != duckdb::LogicalOperatorType::LOGICAL_PROJECTION) { return; }
   auto& projection = op.children[0]->Cast<duckdb::LogicalProjection>();
@@ -352,12 +414,12 @@ void inline_shared_sort_keys(duckdb::LogicalAggregate& op)
   std::map<duckdb::idx_t, std::vector<duckdb::BoundAggregateExpression*>> readers;
   for (auto& expression : op.expressions) {
     auto& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
-    if (find_selector_function(aggregate) == nullptr) { continue; }
+    if (find_selector_function(context, aggregate) == nullptr) { continue; }
     auto const& key = *aggregate.GetChildren()[1];
     if (key.GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) { continue; }
     auto const index = key.Cast<duckdb::BoundReferenceExpression>().Index();
     if (index < projection.expressions.size() &&
-        is_decodable_sort_key(*projection.expressions[index])) {
+        is_decodable_sort_key(context, *projection.expressions[index])) {
       readers[index].push_back(&aggregate);
     }
   }
@@ -431,7 +493,8 @@ bool has_order_by(duckdb::BoundAggregateExpression const& aggregate)
 // Decodes f(v, t) [ORDER BY o]. It orders by t, or by a create_sort_key's terms, reversed for the
 // max forms, then by o. Its FILTER terms are t IS NOT NULL unless t is a sort key, and v IS NOT
 // NULL unless f is a _null form. Moves t, or its terms, and o out of @p aggregate.
-decoded_first decode_selector_function(selector_function const& function,
+decoded_first decode_selector_function(duckdb::ClientContext& context,
+                                       selector_function const& function,
                                        duckdb::BoundAggregateExpression& aggregate)
 {
   auto& children = aggregate.GetChildrenMutable();
@@ -450,7 +513,7 @@ decoded_first decode_selector_function(selector_function const& function,
     decoded.order_by->orders.emplace_back(
       modifiers.order_type, modifiers.null_type, std::move(key));
   };
-  if (is_decodable_sort_key(*children[1])) {
+  if (is_decodable_sort_key(context, *children[1])) {
     auto& terms = children[1]->Cast<duckdb::BoundFunctionExpression>().GetChildrenMutable();
     for (std::size_t i = 0; i < terms.size(); i += 2) {
       add_key(duckdb::OrderModifiers::Parse(
@@ -524,22 +587,23 @@ void decode_row_selector(duckdb::ClientContext& context,
 {
   auto& aggregate      = expression->Cast<duckdb::BoundAggregateExpression>();
   auto const& children = aggregate.GetChildren();
-  auto const* function = find_selector_function(aggregate);
-  bool const any_value = is_any_value(aggregate) && children.size() == 1;
+  auto const* function = find_selector_function(context, aggregate);
+  bool const any_value = is_any_value(context, aggregate) && children.size() == 1;
   if ((function == nullptr && !any_value) ||
       aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
     return;
   }
   bool const skips_null_value = function == nullptr || function->skips_null_value;
   if ((skips_null_value && !can_test_for_null(*children[0])) ||
-      (function != nullptr && !is_decodable_sort_key(*children[1]) &&
+      (function != nullptr && !is_decodable_sort_key(context, *children[1]) &&
        !can_test_for_null(*children[1]))) {
     return;
   }
-  expression = bind_first(context,
-                          aggregate,
-                          function != nullptr ? decode_selector_function(*function, aggregate)
-                                              : decode_any_value(aggregate));
+  expression =
+    bind_first(context,
+               aggregate,
+               function != nullptr ? decode_selector_function(context, *function, aggregate)
+                                   : decode_any_value(aggregate));
 }
 
 duckdb::AggregateFunctionCatalogEntry& builtin_count_entry(duckdb::ClientContext& context)
@@ -1340,7 +1404,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
       "Grouping sets without GROUP BY keys are not supported in GPU aggregates");
   }
 
-  inline_shared_sort_keys(op);
+  inline_shared_sort_keys(context, op);
   for (auto& expression : op.expressions) {
     decode_row_selector(context, expression);
   }

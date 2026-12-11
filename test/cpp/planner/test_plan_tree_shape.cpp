@@ -22,6 +22,7 @@
  *        every operator's `_parent_op` matches its position in the final tree.
  */
 
+#include "core_functions/aggregate/distributive_functions.hpp"
 #include "expression/aggregate_id.hpp"
 #include "expression/ast/aggregate.hpp"
 #include "utils/test_physical_operator.hpp"
@@ -69,9 +70,12 @@
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/common/vector_operations/unary_executor.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
+#include <duckdb/function/aggregate/distributive_functions.hpp>
+#include <duckdb/function/create_sort_key.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/optimizer/cte_filter_pusher.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
+#include <duckdb/parser/parsed_data/create_aggregate_function_info.hpp>
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
@@ -3052,6 +3056,58 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
       "SELECT id % 2 AS g, any_value(CASE WHEN val < id THEN error('val below id') ELSE val END) "
       "FROM big_left GROUP BY id % 2",
       "Unsupported expression in aggregate (falling back to CPU): any_value(");
+  }
+
+  // Another schema's arg_min, any_value or create_sort_key can carry the built-in's signatures,
+  // so only the catalog entry each was bound from tells it apart. Decoded as the built-in, it would
+  // skip its own callbacks.
+  SECTION("selector functions from another schema are not decoded")
+  {
+    REQUIRE_FALSE(con->Query("CREATE SCHEMA custom")->HasError());
+    con->context->RunFunctionInTransaction([&]() {
+      auto& catalog = Catalog::GetCatalog(*con->context, Identifier::InvalidCatalog());
+      // GetFunctions() leaves a set unnamed, and the entry takes the set's name.
+      for (auto [name, functions] : {std::pair{"arg_min", ArgMinFun::GetFunctions()},
+                                     std::pair{"any_value", AnyValueFun::GetFunctions()}}) {
+        functions.name = Identifier(name);
+        CreateAggregateFunctionInfo info(std::move(functions));
+        info.SetQualification(Identifier::InvalidCatalog(), Identifier("custom"));
+        catalog.CreateFunction(*con->context, info);
+      }
+      ScalarFunctionSet sort_key(Identifier("create_sort_key"));
+      sort_key.AddFunction(CreateSortKeyFun::GetFunction());
+      CreateScalarFunctionInfo info(std::move(sort_key));
+      info.SetQualification(Identifier::InvalidCatalog(), Identifier("custom"));
+      catalog.CreateFunction(*con->context, info);
+    });
+    // A FIRST refusal names arg_min() too, so the fragments start at the translator's message.
+    require_rejected("SELECT id % 2 AS g, custom.arg_min(val, id) FROM big_left GROUP BY id % 2",
+                     "Unsupported expression in aggregate (falling back to CPU): arg_min(");
+    require_rejected("SELECT id % 2 AS g, custom.any_value(val) FROM big_left GROUP BY id % 2",
+                     "Unsupported expression in aggregate (falling back to CPU): any_value(");
+    // Undecoded, the key stays an ORDER BY the GPU cannot translate.
+    require_rejected(
+      "SELECT id % 2 AS g, arg_min(val, custom.create_sort_key(id, 'ASC NULLS LAST')) "
+      "FROM big_left GROUP BY id % 2",
+      "Unsupported expression in aggregate (falling back to CPU): create_sort_key");
+  }
+
+  // A collated min takes its arg_min implementation from an unqualified lookup, which an arg_min
+  // in the default database's main schema shadows. Decoded, the query reaches the NOCASE refusal.
+  // Refused as not DuckDB's, it stays an arg_min the GPU cannot translate.
+  SECTION("a collated min whose arg_min is shadowed on the search path is not decoded")
+  {
+    auto const* query = "SELECT pk, min(pname COLLATE NOCASE) FROM parts GROUP BY pk";
+    require_rejected(query, "NOCASE-collated, lower() or upper() ORDER BY key");
+    con->context->RunFunctionInTransaction([&]() {
+      auto functions = ArgMinFun::GetFunctions();
+      functions.name = Identifier("arg_min");
+      CreateAggregateFunctionInfo info(std::move(functions));
+      info.SetQualification(Identifier::InvalidCatalog(), Identifier("main"));
+      Catalog::GetCatalog(*con->context, Identifier::InvalidCatalog())
+        .CreateFunction(*con->context, info);
+    });
+    require_rejected(query, "Unsupported expression in aggregate (falling back to CPU): arg_min(");
   }
 
   SECTION("an ungrouped ordered FIRST is refused")
