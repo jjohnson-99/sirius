@@ -15,19 +15,26 @@
  */
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "expression/ast/from_duckdb.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_filter.hpp"
+#include "op/sirius_physical_window.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
 
 #include <cudf/types.hpp>
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace sirius::planner {
@@ -49,6 +56,76 @@ duckdb::vector<std::unique_ptr<sirius::ast::node>> translate_expressions(
   return out;
 }
 
+// Whether column @p slot of @p op is the result of a window that computes nothing else, reached
+// through projections that only forward it. The window may compute that result more than once:
+// DuckDB repeats `row_number()` when a query both returns it and filters on it.
+bool is_lone_window_result(duckdb::LogicalOperator const& op, duckdb::idx_t slot)
+{
+  auto const* node = &op;
+  while (node->type == duckdb::LogicalOperatorType::LOGICAL_PROJECTION) {
+    if (slot >= node->expressions.size() ||
+        node->expressions[slot]->GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF) {
+      return false;
+    }
+    slot = node->expressions[slot]->Cast<duckdb::BoundReferenceExpression>().Index();
+    node = node->children[0].get();
+  }
+  return node->type == duckdb::LogicalOperatorType::LOGICAL_WINDOW &&
+         slot >= node->children[0]->types.size() &&
+         std::ranges::all_of(node->expressions, [&](auto const& expression) {
+           return expression->Equals(*node->expressions.front());
+         });
+}
+
+// The highest window result that @p filter can keep, from its conjuncts of the form `result <= n`,
+// `result < n` and `result = n`. Must run before the child is planned, which can change its types.
+std::optional<std::int64_t> window_result_limit(duckdb::LogicalFilter const& filter)
+{
+  std::optional<std::int64_t> limit;
+  for (auto const& predicate : filter.expressions) {
+    if (!duckdb::BoundComparisonExpression::IsComparison(*predicate)) { continue; }
+    auto const& comparison = predicate->Cast<duckdb::BoundFunctionExpression>();
+    auto const& left       = duckdb::BoundComparisonExpression::Left(comparison);
+    auto const& right      = duckdb::BoundComparisonExpression::Right(comparison);
+    if (left.GetExpressionClass() != duckdb::ExpressionClass::BOUND_REF ||
+        right.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) {
+      continue;
+    }
+    auto const& value = right.Cast<duckdb::BoundConstantExpression>().GetValue();
+    if (value.IsNull() || value.type() != duckdb::LogicalType::BIGINT) { continue; }
+    if (!is_lone_window_result(*filter.children[0],
+                               left.Cast<duckdb::BoundReferenceExpression>().Index())) {
+      continue;
+    }
+    auto bound = value.GetValue<std::int64_t>();
+    switch (predicate->GetExpressionType()) {
+      case duckdb::ExpressionType::COMPARE_EQUAL:
+      case duckdb::ExpressionType::COMPARE_LESSTHANOREQUALTO: break;
+      case duckdb::ExpressionType::COMPARE_LESSTHAN:
+        if (bound < 2) { continue; }
+        --bound;
+        break;
+      default: continue;
+    }
+    // A bound below 1 keeps nothing. The filter handles it.
+    if (bound < 1) { continue; }
+    limit = limit ? std::min(*limit, bound) : bound;
+  }
+  return limit;
+}
+
+// Records @p limit on the ranking window below @p plan, if projections alone lie between them.
+void set_group_limit(op::sirius_physical_operator& plan, std::int64_t limit)
+{
+  auto* node = &plan;
+  while (node->type == op::SiriusPhysicalOperatorType::PROJECTION && node->children.size() == 1) {
+    node = node->children[0].get();
+  }
+  if (node->type != op::SiriusPhysicalOperatorType::WINDOW) { return; }
+  auto& window = node->Cast<op::sirius_physical_window>();
+  if (window.single_ranking()) { window.group_limit = limit; }
+}
+
 }  // namespace
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
@@ -59,7 +136,9 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalFilter& op)
   for (auto const& predicate : op.expressions) {
     reject_nested_column_operation(*predicate, "a filter predicate");
   }
+  auto const group_limit                                        = window_result_limit(op);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan = create_plan(*op.children[0]);
+  if (group_limit) { set_group_limit(*plan, *group_limit); }
 
   // A filter that carries a projection map drops/reorders columns on its way out. When there is a
   // predicate to evaluate, fold that gather into the filter's select(): the predicate runs over the

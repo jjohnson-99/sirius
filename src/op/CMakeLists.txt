@@ -127,6 +127,7 @@ target_sources(
           sirius_physical_union.cpp
           sirius_physical_window.cpp
           sirius_physical_window_ghost_slice.cpp
+          sirius_physical_window_group_limit.cpp
           sirius_physical_window_index.cpp
           aggregate/average.cu
           aggregate/wide_integer_sum.cu

@@ -167,6 +167,22 @@ class sirius_physical_window : public sirius_physical_operator {
   /// The window ORDER BY. Empty for a window of aggregates over the whole partition.
   [[nodiscard]] window_order const& order() const;
 
+  /// The one ranking function this window evaluates, once or repeatedly, or `std::nullopt` for any
+  /// other window.
+  [[nodiscard]] std::optional<ranking_function> single_ranking() const noexcept
+  {
+    auto const* ranking = std::get_if<ranking_mode>(&_mode);
+    if (!ranking) { return std::nullopt; }
+    auto const function = ranking->functions.front();
+    for (auto const other : ranking->functions) {
+      if (other != function) { return std::nullopt; }
+    }
+    return function;
+  }
+
+  /// Highest rank the filter above this window keeps. Set only when `single_ranking()` has a value.
+  std::optional<std::int64_t> group_limit;
+
   /// Framed evaluation plan when in framed mode, or nullptr otherwise.
   [[nodiscard]] framed_window_plan const* framed_plan() const noexcept;
 

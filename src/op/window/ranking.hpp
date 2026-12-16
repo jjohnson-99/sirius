@@ -26,6 +26,7 @@
 
 #include <cuda/stream_ref>
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -81,6 +82,28 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   std::vector<cudf::size_type> const& partition_columns,
   window_order const& order,
   std::vector<ranking_function> const& functions,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
+
+/**
+ * @brief Keep the rows of @p input whose rank within @p input is at most @p limit.
+ *
+ * @p input may hold only part of each partition. A row's rank there is never higher than its rank
+ * over the whole partition, so every row that a later window ranks within @p limit is kept, along
+ * with all rows that precede it. The later window therefore gives kept rows their true rank.
+ *
+ * @param function The ranking function the later window evaluates.
+ * @param limit Highest rank to keep, at least 1.
+ * @return The kept rows with every column of @p input, in partition and order key order.
+ *
+ * @throws std::invalid_argument if @p limit is below 1, or as `evaluate_ranking_window`.
+ */
+std::unique_ptr<cudf::table> limit_rows_by_rank(
+  cudf::table_view input,
+  std::vector<cudf::size_type> const& partition_columns,
+  window_order const& order,
+  ranking_function function,
+  std::int64_t limit,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 

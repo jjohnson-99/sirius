@@ -148,6 +148,7 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   SORT_KEY_SAMPLE,
   WINDOW_INDEX,
   WINDOW_GHOST_SLICE,
+  WINDOW_GROUP_LIMIT,
   GPU_VALUES,
   GENERATOR,
   GPU_SCAN,

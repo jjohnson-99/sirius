@@ -93,6 +93,7 @@
 #include "op/sirius_physical_union.hpp"
 #include "op/sirius_physical_window.hpp"
 #include "op/sirius_physical_window_ghost_slice.hpp"
+#include "op/sirius_physical_window_group_limit.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
@@ -2182,6 +2183,21 @@ void insert_gpu_pipeline_operators_recursive(
         slicer->children.push_back(std::move(indexed_sort));
         slot->children[0] = std::move(slicer);
       } else {
+        auto const limit_mode = sirius::op::group_limit_mode_from_env();
+        if (window.group_limit && limit_mode != sirius::op::group_limit_mode::off) {
+          auto child   = std::move(slot->children[0]);
+          auto types   = child->types;
+          auto limiter = duckdb::make_uniq<sirius::op::sirius_physical_window_group_limit>(
+            std::move(types),
+            slot->estimated_cardinality,
+            window.partition_columns(),
+            window.order(),
+            *window.single_ranking(),
+            *window.group_limit,
+            limit_mode);
+          limiter->children.push_back(std::move(child));
+          slot->children[0] = std::move(limiter);
+        }
         slot->children[0] = build_window_exchange(std::move(slot->children[0]),
                                                   keys,
                                                   slot->estimated_cardinality,

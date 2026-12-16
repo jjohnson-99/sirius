@@ -17,11 +17,13 @@
 #include "op/window/ranking.hpp"
 
 #include <cudf/aggregation.hpp>
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/stream_compaction.hpp>
 #include <cudf/unary.hpp>
 
 #include <algorithm>
@@ -101,25 +103,21 @@ std::unique_ptr<cudf::groupby_scan_aggregation> make_scan(ranking_function funct
   throw std::invalid_argument("Unsupported ranking function");
 }
 
-}  // namespace
+// The rows of a window input in (partition, order) order, with one rank column per function in that
+// same order.
+struct sorted_ranks {
+  std::unique_ptr<cudf::column> row_order;
+  std::vector<std::unique_ptr<cudf::column>> ranks;
+};
 
-std::unique_ptr<cudf::table> evaluate_ranking_window(
-  cudf::table_view input,
-  std::vector<cudf::size_type> const& partition_columns,
-  window_order const& order,
-  std::vector<ranking_function> const& functions,
-  ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+// Ranks a nonempty, validated input without putting the ranks back in input order.
+sorted_ranks rank_sorted_rows(cudf::table_view input,
+                              std::vector<cudf::size_type> const& partition_columns,
+                              window_order const& order,
+                              std::vector<ranking_function> const& functions,
+                              ::cuda::stream_ref stream,
+                              rmm::device_async_resource_ref mr)
 {
-  validate(input, partition_columns, order, functions);
-  if (input.num_rows() == 0) {
-    std::vector<std::unique_ptr<cudf::column>> empty;
-    for (std::size_t i = 0; i < functions.size(); ++i) {
-      empty.push_back(cudf::make_empty_column(result_type));
-    }
-    return std::make_unique<cudf::table>(std::move(empty));
-  }
-
   // Without PARTITION BY the whole input is one partition, and a constant column is its key. A
   // constant column is already in sorted order, so it takes no part in the sort or the gather.
   std::unique_ptr<cudf::column> unpartitioned;
@@ -195,7 +193,29 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
   for (auto& scan : scans) {
     scanned_columns.push_back(std::move(scan.results.front()));
   }
-  scans.clear();
+  return {std::move(row_order), std::move(scanned_columns)};
+}
+
+}  // namespace
+
+std::unique_ptr<cudf::table> evaluate_ranking_window(
+  cudf::table_view input,
+  std::vector<cudf::size_type> const& partition_columns,
+  window_order const& order,
+  std::vector<ranking_function> const& functions,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  validate(input, partition_columns, order, functions);
+  if (input.num_rows() == 0) {
+    std::vector<std::unique_ptr<cudf::column>> empty;
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+      empty.push_back(cudf::make_empty_column(result_type));
+    }
+    return std::make_unique<cudf::table>(std::move(empty));
+  }
+  auto [row_order, scanned_columns] =
+    rank_sorted_rows(input, partition_columns, order, functions, stream, mr);
 
   // The scan results are in sorted order and need to be permuted back into the input row order.
   // Once that is done, apply any necessary result widening, one column at a time so that only the
@@ -211,6 +231,37 @@ std::unique_ptr<cudf::table> evaluate_ranking_window(
     }
   }
   return std::make_unique<cudf::table>(std::move(columns));
+}
+
+std::unique_ptr<cudf::table> limit_rows_by_rank(
+  cudf::table_view input,
+  std::vector<cudf::size_type> const& partition_columns,
+  window_order const& order,
+  ranking_function function,
+  std::int64_t limit,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  std::vector<ranking_function> const functions{function};
+  validate(input, partition_columns, order, functions);
+  if (limit < 1) { throw std::invalid_argument("Group limit must be at least 1"); }
+  if (input.num_rows() == 0) { return cudf::empty_like(input); }
+  auto [row_order, ranks] =
+    rank_sorted_rows(input, partition_columns, order, functions, stream, mr);
+  cudf::numeric_scalar<std::int64_t> const bound(limit, true, stream, mr);
+  auto keep = cudf::binary_operation(ranks.front()->view(),
+                                     bound,
+                                     cudf::binary_operator::LESS_EQUAL,
+                                     cudf::data_type{cudf::type_id::BOOL8},
+                                     stream,
+                                     mr);
+  ranks.clear();
+  auto kept_rows =
+    cudf::apply_boolean_mask(cudf::table_view({row_order->view()}), keep->view(), stream, mr);
+  row_order.reset();
+  keep.reset();
+  return cudf::gather(
+    input, kept_rows->view().column(0), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
 }
 
 }  // namespace sirius::op
