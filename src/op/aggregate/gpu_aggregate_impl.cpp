@@ -40,6 +40,8 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <iterator>
 #include <numeric>
@@ -139,7 +141,7 @@ namespace {
 std::unique_ptr<cudf::column> decode_key_codes(cudf::column_view const& codes,
                                                cudf::column_view const& strings,
                                                ::cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               ::cuda::mr::device_resource_ref mr)
 {
   if (codes.size() == 0) { return cudf::make_empty_column(strings.type()); }
   cudf::column_view const code_values(
@@ -667,7 +669,7 @@ std::vector<std::unique_ptr<cudf::column>> make_empty_input_row(
   cudf::table_view aggregate_cols,
   const std::vector<cudf::aggregation::Kind>& aggregates,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> row;
   row.reserve(aggregates.size());
@@ -719,7 +721,7 @@ std::unique_ptr<cudf::table> expand_grouping_sets(
   const std::vector<std::vector<std::size_t>>& grouping_functions,
   const std::vector<std::unique_ptr<cudf::column>>& encoded_keys,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::optional<cudf::column_view>> key_strings(num_keys);
   for (std::size_t k = 0; k < encoded_keys.size() && k < num_keys; ++k) {

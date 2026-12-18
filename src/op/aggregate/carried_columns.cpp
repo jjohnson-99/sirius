@@ -28,6 +28,8 @@
 #include <cudf/stream_compaction.hpp>
 #include <cudf/transform.hpp>
 
+#include <cuda/memory_resource>
+
 #include <algorithm>
 #include <format>
 #include <numeric>
@@ -40,7 +42,7 @@ namespace sirius::op::detail {
 std::unique_ptr<cudf::table> aggregate_carried_columns_only(cudf::table_view input,
                                                             cudf::size_type num_keys,
                                                             ::cuda::stream_ref stream,
-                                                            rmm::device_async_resource_ref mr)
+                                                            ::cuda::mr::device_resource_ref mr)
 {
   std::vector<cudf::size_type> keys(static_cast<std::size_t>(num_keys));
   std::iota(keys.begin(), keys.end(), cudf::size_type{0});
@@ -102,7 +104,7 @@ struct row_ranking {
 row_ranking rank_rows(cudf::table_view carried,
                       carried_row_order const& order,
                       ::cuda::stream_ref stream,
-                      rmm::device_async_resource_ref mr)
+                      ::cuda::mr::device_resource_ref mr)
 {
   auto row_positions = cudf::sequence(
     carried.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
@@ -137,7 +139,7 @@ carried_selector_request append_ranked_request(
   carried_selector const& selector,
   row_ranking ranking,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   carried_selector_request selector_request{};
   selector_request.ranks         = std::move(ranking.ranks);
@@ -177,7 +179,7 @@ carried_selector_request append_carried_selector_request(
   cudf::table_view carried,
   carried_selector const& selector,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   return append_ranked_request(
     requests, carried, selector, rank_rows(carried, selector.order, stream, mr), stream, mr);
@@ -190,7 +192,7 @@ namespace {
 std::unique_ptr<cudf::column> nulls_past_end(cudf::column_view rows,
                                              cudf::size_type num_rows,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   return cudf::replace_nulls(
     rows, cudf::numeric_scalar<cudf::size_type>(num_rows, true, stream), stream, mr);
@@ -204,7 +206,7 @@ std::vector<std::unique_ptr<cudf::column>> gather_carried_columns(
   carried_selector_request const& selector_request,
   cudf::column_view selected,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   // Without eligibility `selected` has no nulls, so every gathered row is in range.
   auto const policy   = selector.eligibility_position ? cudf::out_of_bounds_policy::NULLIFY
@@ -239,7 +241,7 @@ std::vector<carried_selector_request> append_carried_selector_requests(
   cudf::table_view carried,
   std::span<carried_selector const> selectors,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<carried_selector_request> selector_requests;
   selector_requests.reserve(selectors.size());
@@ -265,7 +267,7 @@ std::vector<std::unique_ptr<cudf::column>> gather_carried_block(
   std::span<cudf::groupby::aggregation_result const> results,
   [[maybe_unused]] std::string_view caller,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> block(static_cast<std::size_t>(carried.num_columns()));
   for (std::size_t selector_idx = 0; selector_idx < selectors.size(); ++selector_idx) {

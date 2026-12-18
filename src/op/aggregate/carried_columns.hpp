@@ -38,8 +38,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>
 
 #include <cstddef>
@@ -106,7 +105,7 @@ namespace sirius::op::detail {
   cudf::table_view input,
   cudf::size_type num_keys,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Checks that @p selectors can drive a grouped aggregate over @p num_carried carried columns
@@ -164,7 +163,7 @@ struct carried_selector_request {
   cudf::table_view carried,
   carried_selector const& selector,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Gathers the carried columns of each group's row
@@ -188,7 +187,7 @@ struct carried_selector_request {
   carried_selector_request const& selector_request,
   cudf::column_view selected,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Whether keeping an arbitrary row of each group satisfies @p selectors
@@ -221,7 +220,7 @@ struct carried_selector_request {
   cudf::table_view carried,
   std::span<carried_selector const> selectors,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Gathers every selector's carried columns of each group's row, in carried-block order
@@ -245,6 +244,6 @@ struct carried_selector_request {
   std::span<cudf::groupby::aggregation_result const> results,
   std::string_view caller,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  ::cuda::mr::device_resource_ref mr);
 
 }  // namespace sirius::op::detail
