@@ -62,6 +62,13 @@ struct limits {
 void validate(limits const& caps);
 
 /**
+ * @brief Whether @c plan_slices weighs rows in bytes under @p caps
+ *
+ * False when @c max_bytes is 1, which limits each slice to one row, or `SIZE_MAX`.
+ */
+[[nodiscard]] bool accounts_bytes(limits const& caps) noexcept;
+
+/**
  * @brief Formats @p caps as `max_rows=<rows>, max_bytes=<bytes>`
  */
 std::string to_string(limits const& caps);

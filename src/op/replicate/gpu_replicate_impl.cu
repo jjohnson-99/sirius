@@ -242,6 +242,12 @@ void validate(limits const& caps)
   }
 }
 
+bool accounts_bytes(limits const& caps) noexcept
+{
+  // Every row costs at least one byte, so a one-byte target is a one-row limit.
+  return caps.max_bytes != 1 && caps.max_bytes != std::numeric_limits<std::size_t>::max();
+}
+
 std::string to_string(limits const& caps)
 {
   return "max_rows=" + std::to_string(caps.max_rows) +
@@ -288,11 +294,9 @@ std::vector<slice> plan_slices(cudf::table_view const& data,
   rmm::device_uvector<std::int64_t> row_prefix(rows, stream, mr);
   auto* const row_prefix_data = row_prefix.data();
   thrust::inclusive_scan(policy, counts64, counts64 + rows, row_prefix_data);
-  // Every row costs at least one byte, so a one-byte target is a one-row limit.
-  auto const limit_bytes =
-    caps.max_bytes != 1 && caps.max_bytes != std::numeric_limits<std::size_t>::max();
-  auto const bit_counts = limit_bytes ? cudf::row_bit_count(data, stream, mr) : nullptr;
-  auto const* bits      = bit_counts ? bit_counts->view().data<std::int32_t>() : nullptr;
+  auto const limit_bytes = accounts_bytes(caps);
+  auto const bit_counts  = limit_bytes ? cudf::row_bit_count(data, stream, mr) : nullptr;
+  auto const* bits       = bit_counts ? bit_counts->view().data<std::int32_t>() : nullptr;
   rmm::device_uvector<std::int64_t> byte_prefix(limit_bytes ? rows : 0, stream, mr);
   if (limit_bytes) {
     auto const copies_bytes_it = thrust::make_transform_iterator(

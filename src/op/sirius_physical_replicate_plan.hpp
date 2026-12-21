@@ -101,6 +101,9 @@ class sirius_physical_replicate_plan : public sirius_physical_operator {
   /**
    * @brief Plans the slices of each input batch
    *
+   * On a GPU, each batch's byte cap is lowered to an eighth of that GPU's memory limit, unless the
+   * caps skip byte accounting. `params_to_string` still shows the caps given to the constructor.
+   *
    * @throws sirius::internal_exception if a batch is null or not as wide as @c types, or
    * `gpu_replicate_impl::plan_slices` rejects its count column
    *

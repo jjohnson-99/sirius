@@ -22,13 +22,38 @@
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
+#include <cucascade/memory/memory_space.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace sirius {
 namespace op {
+namespace {
+
+//! Share of a GPU's memory limit one slice may take, as for a PARTITION input group: a retry
+//! repeats the same slice, so only a smaller target helps. It wins over the planner's
+//! `replicate_min_slice_bytes` floor.
+constexpr std::size_t gpu_memory_share = 8;
+
+//! @p caps with the byte cap lowered for a batch in @p space. Caps that skip byte accounting, as
+//! `concat_batch_bytes = 0` gives, stay as they are.
+gpu_replicate_impl::limits capped_for(gpu_replicate_impl::limits caps,
+                                      cucascade::memory::memory_space const& space) noexcept
+{
+  if (!gpu_replicate_impl::accounts_bytes(caps) ||
+      space.get_tier() != cucascade::memory::Tier::GPU || space.get_max_memory() == 0) {
+    return caps;
+  }
+  caps.max_bytes =
+    std::min(caps.max_bytes, std::max<std::size_t>(1, space.get_max_memory() / gpu_memory_share));
+  return caps;
+}
+
+}  // namespace
 
 replicate_plan_data::replicate_plan_data(
   std::vector<std::shared_ptr<::cucascade::data_batch>> batches,
@@ -89,12 +114,12 @@ std::unique_ptr<operator_data> sirius_physical_replicate_plan::execute(
         "REPLICATE_PLAN: input batch has {} columns, expected {}", view.num_columns(), width);
     }
     cudf::table_view const data{std::vector<cudf::column_view>(view.begin(), view.end() - 1)};
-    slices.push_back(
-      gpu_replicate_impl::plan_slices(data,
-                                      view.column(width - 1),
-                                      _output_limits,
-                                      stream,
-                                      batch.get_memory_space()->get_default_allocator()));
+    auto const& space = *batch.get_memory_space();
+    slices.push_back(gpu_replicate_impl::plan_slices(data,
+                                                     view.column(width - 1),
+                                                     capped_for(_output_limits, space),
+                                                     stream,
+                                                     space.get_default_allocator()));
   }
   return std::make_unique<replicate_plan_data>(batches, std::move(slices));
 }

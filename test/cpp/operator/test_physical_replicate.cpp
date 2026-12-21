@@ -71,10 +71,12 @@ using batch_ptr        = std::shared_ptr<cucascade::data_batch>;
 constexpr std::size_t unbounded_bytes = std::size_t{1} << 62;
 
 //! An `INT64` column; row `i` is NULL when `valid` is given and `valid[i]` is false.
-std::unique_ptr<cudf::column> int64_column(std::vector<std::int64_t> const& values,
-                                           std::optional<std::vector<bool>> const& valid = {})
+std::unique_ptr<cudf::column> int64_column(
+  std::vector<std::int64_t> const& values,
+  std::optional<std::vector<bool>> const& valid = {},
+  cucascade::memory::memory_space& space        = *get_default_gpu_space())
 {
-  auto mr     = get_resource_ref(*get_default_gpu_space());
+  auto mr     = get_resource_ref(space);
   auto stream = default_stream();
   auto size   = static_cast<cudf::size_type>(values.size());
   auto column = cudf::make_numeric_column(
@@ -99,14 +101,17 @@ std::unique_ptr<cudf::column> int64_column(std::vector<std::int64_t> const& valu
   return column;
 }
 
-std::unique_ptr<cudf::column> string_column(std::vector<std::string> const& values)
+std::unique_ptr<cudf::column> string_column(
+  std::vector<std::string> const& values,
+  cucascade::memory::memory_space& space = *get_default_gpu_space())
 {
-  return make_string_column(values, default_stream(), get_resource_ref(*get_default_gpu_space()));
+  return make_string_column(values, default_stream(), get_resource_ref(space));
 }
 
-std::shared_ptr<cucascade::data_batch> batch_of(std::vector<std::unique_ptr<cudf::column>> columns)
+std::shared_ptr<cucascade::data_batch> batch_of(
+  std::vector<std::unique_ptr<cudf::column>> columns,
+  cucascade::memory::memory_space& space = *get_default_gpu_space())
 {
-  auto& space = *get_default_gpu_space();
   return sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
                                  space,
                                  default_stream(),
@@ -159,8 +164,7 @@ void require_exact_tiling(std::vector<replicate::slice> const& slices,
   }
   auto const max_bytes = static_cast<std::int64_t>(
     std::min<std::size_t>(caps.max_bytes, std::numeric_limits<std::int64_t>::max()));
-  bool const byte_accounting =
-    caps.max_bytes != 1 && caps.max_bytes != std::numeric_limits<std::size_t>::max();
+  bool const byte_accounting = replicate::accounts_bytes(caps);
 
   std::int64_t next = 0;
   for (auto const& part : slices) {
@@ -636,6 +640,16 @@ TEST_CASE("gpu_replicate_impl - a zero cap throws", "[operator][replicate]")
   CHECK_THROWS_AS(plan_of(data, counts_column->view(), {4, 0}), sirius::internal_exception);
 }
 
+TEST_CASE("gpu_replicate_impl - accounts_bytes is false only for a one-byte or unbounded cap",
+          "[operator][replicate]")
+{
+  CHECK_FALSE(replicate::accounts_bytes({4, 1}));
+  CHECK_FALSE(replicate::accounts_bytes({4, std::numeric_limits<std::size_t>::max()}));
+  CHECK(replicate::accounts_bytes({4, 2}));
+  CHECK(replicate::accounts_bytes(
+    {4, static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())}));
+}
+
 TEST_CASE("gpu_replicate_impl - a narrower integer count column is widened",
           "[operator][replicate]")
 {
@@ -772,6 +786,72 @@ TEST_CASE("sirius_physical_replicate_plan rejects a bad count, and both operator
                   sirius::internal_exception);
   CHECK_THROWS_AS(sirius_physical_replicate_plan(with_count({}), {4, 1}, 0),
                   sirius::internal_exception);
+}
+
+TEST_CASE("sirius_physical_replicate_plan keeps a slice under an eighth of its batch's GPU",
+          "[operator][replicate]")
+{
+  // A GPU of 64 MiB, 90% of it usable. The default GPU space is larger, so a cap read from it
+  // would cut fewer slices.
+  auto manager = initialize_memory_manager(
+    1, {.gpu_bytes = std::size_t{64} << 20, .gpu_reservation_fraction = 0.9});
+  auto const* gpu = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(gpu != nullptr);
+  auto& space = *const_cast<cucascade::memory::memory_space*>(gpu);
+  REQUIRE(space.get_max_memory() > 0);
+  auto const gpu_cap = space.get_max_memory() / 8;
+  REQUIRE(gpu_cap > (std::size_t{1} << 20));
+
+  // 20,000 copies of one row of 1 KiB of characters plus a 4-byte offset: about 20 MB.
+  constexpr std::int64_t copies      = 20'000;
+  constexpr std::int64_t row_bytes   = 1024 + 4;
+  constexpr std::int64_t total_bytes = copies * row_bytes;
+  auto const plan                    = [&](fanout& op) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(string_column({std::string(1024, 'x')}, space));
+    columns.push_back(int64_column({copies}, {}, space));
+    auto const planned = op.plan_sink.execute(
+      pipelineable_operator_data(std::vector<batch_ptr>{batch_of(std::move(columns), space)}),
+      default_stream());
+    auto const& per_batch = dynamic_cast<sirius::op::replicate_plan_data const&>(*planned).slices();
+    REQUIRE(per_batch.size() == 1);
+    return per_batch.front();
+  };
+  // Copies of one row are cut at each multiple of the byte cap, so the cap alone fixes the count.
+  auto const require_cut_at = [&](std::vector<replicate::slice> const& slices,
+                                  std::int64_t max_bytes) {
+    REQUIRE(slices.size() == static_cast<std::size_t>((total_bytes - 1) / max_bytes + 1));
+    std::int64_t next = 0;
+    for (auto const& part : slices) {
+      CHECK(part.output_begin == next);
+      REQUIRE(part.output_bytes.has_value());
+      CHECK(*part.output_bytes - row_bytes < max_bytes);
+      next = part.output_end;
+    }
+    CHECK(next == copies);
+  };
+  constexpr auto all_rows = std::numeric_limits<cudf::size_type>::max();
+
+  SECTION("a larger cap is lowered to the GPU's share")
+  {
+    fanout op({duckdb::LogicalType::VARCHAR}, {all_rows, std::size_t{1} << 30});
+    require_cut_at(plan(op), static_cast<std::int64_t>(gpu_cap));
+    CHECK(op.plan_sink.params_to_string() ==
+          " (max_rows=" + std::to_string(all_rows) + ", max_bytes=1073741824)");
+  }
+  SECTION("a smaller cap is kept")
+  {
+    fanout op({duckdb::LogicalType::VARCHAR}, {all_rows, std::size_t{1} << 20});
+    require_cut_at(plan(op), std::int64_t{1} << 20);
+  }
+  SECTION("caps without byte accounting are not capped")
+  {
+    fanout op({duckdb::LogicalType::VARCHAR}, {all_rows, std::numeric_limits<std::size_t>::max()});
+    auto const slices = plan(op);
+    REQUIRE(slices.size() == 1);
+    CHECK(slices.front().output_end == copies);
+    CHECK_FALSE(slices.front().output_bytes.has_value());
+  }
 }
 
 TEST_CASE(
