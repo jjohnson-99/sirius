@@ -1917,6 +1917,43 @@ TEST_CASE("Merge selectors weigh every row of a key that repeats within one part
         std::map<int64_t, std::optional<int64_t>>{{0, 10}, {1, 50}});
 }
 
+TEST_CASE("Merge selectors weigh every row of a key that repeats within a lone partial",
+          "[operator][merge_grouped_agg][row_selector]")
+{
+  // A grouped PARTITION can hand the merge one batch that repeats a key. Same columns and
+  // selectors as the case above, with only its first partial: key 0's two winners are different
+  // rows of it, and key 1 has no eligible row.
+  auto* mem_space = get_shared_mem_space();
+  auto only       = make_selector_batch({{std::vector<int64_t>{0, 0, 1}},
+                                         {std::vector<int64_t>{1, 2, 3}},
+                                         {std::vector<int64_t>{1, 2, 1}},
+                                         {std::vector<bool>{false, true, false}},
+                                         {std::vector<int64_t>{10, 20, 30}},
+                                         {std::vector<int64_t>{9, 5, 1}}},
+                                  *mem_space);
+  std::vector<read_only_data_batch> ro_batches;
+  ro_batches.push_back(only->to_read_only());
+  auto const [descending, descending_nulls] = to_cudf_sort_order(
+    {sirius::ast::sort_direction::descending, sirius::ast::null_placement::last});
+  std::vector<carried_selector> const selectors{
+    {.positions = {0, 1, 2}, .order = ascending_order(1), .eligibility_position = 2},
+    {.positions = {3, 4},
+     .order     = {
+           .key_positions = {4}, .column_order = {descending}, .null_precedence = {descending_nulls}}}};
+  auto output = gpu_merge_impl::merge_grouped_aggregate(ro_batches,
+                                                        1,
+                                                        {},
+                                                        /*num_carried=*/5,
+                                                        selectors,
+                                                        cudf::get_default_stream(),
+                                                        *mem_space);
+  ro_batches.clear();
+  CHECK(nullable_value_by_key(*output, 1) ==
+        std::map<int64_t, std::optional<int64_t>>{{0, 2}, {1, std::nullopt}});
+  CHECK(nullable_value_by_key(*output, 4) ==
+        std::map<int64_t, std::optional<int64_t>>{{0, 10}, {1, 30}});
+}
+
 TEST_CASE("Grouped aggregate refuses selectors that do not partition the carried columns",
           "[operator][merge_grouped_agg][row_selector]")
 {
