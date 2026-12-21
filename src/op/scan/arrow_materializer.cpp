@@ -12,6 +12,7 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream_ref>  // IWYU pragma: keep
 
 #include <algorithm>
@@ -30,7 +31,7 @@ std::unique_ptr<cudf::table> detail::import_arrow_device_columns(
   arrow_source_profile const& profile,
   std::shared_ptr<arrow_device_validation_status> observed,
   cucascade::exec::submission& submission,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   if (!observed) throw std::invalid_argument("Arrow device validation requires a readback owner");
   submission.on_retire([observed](cudaError_t) noexcept {});
@@ -227,7 +228,7 @@ void normalize_columns(normalized_batch& batch,
 std::unique_ptr<cudf::table> copy_columns(normalized_batch const& batch,
                                           cudf::size_type rows,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          ::cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.reserve(batch.columns.size());
@@ -237,8 +238,6 @@ std::unique_ptr<cudf::table> copy_columns(normalized_batch const& batch,
         cudaMemcpyAsync(destination, source, bytes, cudaMemcpyHostToDevice, stream.get()));
   };
   for (auto const& input : batch.columns) {
-    // create_null_mask returns the mask buffer type of the linked cuDF, so the same
-    // code builds against the pinned release and the nightly API.
     auto const mask_state =
       input.nulls ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED;
     auto mask = cudf::create_null_mask(rows, mask_state, stream, mr);
@@ -707,7 +706,7 @@ void owned_arrow_batch::validate_for(materialization_program const& program) con
 materialized_batch import_arrow_host(std::shared_ptr<owned_arrow_batch> input,
                                      materialization_program const& program,
                                      exec::retire_lane& lane,
-                                     rmm::device_async_resource_ref mr)
+                                     ::cuda::mr::device_resource_ref mr)
 {
   if (!input || !input->capacity || !program.contract || !program.generation)
     throw std::invalid_argument("Arrow import requires admitted input and program");
@@ -823,7 +822,7 @@ materialized_batch import_arrow_host(std::shared_ptr<owned_arrow_batch> input,
 arrow_stream_result materialize_arrow_stream(arrow_batch_source& source,
                                              materialization_program const& program,
                                              exec::retire_lane& lane,
-                                             rmm::device_async_resource_ref mr,
+                                             ::cuda::mr::device_resource_ref mr,
                                              arrow_batch_sink sink,
                                              arrow_stream_limits limits)
 {

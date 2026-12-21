@@ -17,6 +17,8 @@
 #include <cudf/cudf_utils.hpp>
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
+
 #include <log/logging.hpp>
 #include <op/scan/iceberg_delete_filter.hpp>
 #include <op/scan/iceberg_equality_delete_mask.hpp>
@@ -38,7 +40,7 @@ equality_delete_filter::equality_delete_filter(std::shared_ptr<const IcebergDele
 std::unique_ptr<cudf::table> equality_delete_filter::apply(std::unique_ptr<cudf::table> tbl,
                                                            batch_layout,
                                                            ::cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           ::cuda::mr::device_resource_ref mr)
 {
   auto const n_rows = tbl->num_rows();
   if (n_rows == 0 || _probes.empty()) { return tbl; }
@@ -80,10 +82,12 @@ std::unique_ptr<cudf::table> equality_delete_filter::apply(std::unique_ptr<cudf:
     // These allocations are part of this batch's footprint, so they come from the scan's
     // resource -- the default one is invisible to the accounting that drives downgrade decisions.
     auto build_indices = group.hash_join->left_join(tbl->select(data_key_indices), stream, mr);
+    cudf::device_span<cudf::size_type const> const indices{build_indices->data(),
+                                                           build_indices->size()};
     if (!keep) {
-      keep = make_anti_join_mask(*build_indices, n_rows, stream, mr);
+      keep = make_anti_join_mask(indices, n_rows, stream, mr);
     } else {
-      clear_matched_rows(*build_indices, keep->mutable_view(), stream);
+      clear_matched_rows(indices, keep->mutable_view(), stream);
     }
   }
 

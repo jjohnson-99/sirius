@@ -137,11 +137,13 @@ class sirius_physical_replicate : public sirius_physical_operator {
     sirius_physical_operator const& producer) const override;
 
   /**
-   * @brief True: the one port's batches are claimed slice by slice as they are queued
+   * @brief The one port is read as its batches arrive: they are claimed slice by slice as they
+   * are queued
    */
-  [[nodiscard]] bool streams_partial_input(std::string_view /*port_id*/) const override
+  [[nodiscard]] port_residency_policy input_residency_policy(
+    std::string_view /*port_id*/) const override
   {
-    return true;
+    return {.consumed_as_it_arrives = true};
   }
 
   /**

@@ -17,7 +17,10 @@
 #include "io/parquet_helpers.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -416,6 +419,76 @@ bool is_signed_int64(pq::SchemaElement const& element)
   auto const& logical = element.logical_type;
   return !logical || (logical->type == pq::LogicalType::INTEGER && logical->int_type &&
                       logical->int_type->bitWidth == 64 && logical->int_type->isSigned);
+}
+
+std::vector<std::size_t> root_children(pq::FileMetaData const& meta)
+{
+  if (meta.schema.empty()) { throw std::runtime_error("[parquet_helpers] empty parquet schema"); }
+  return children(meta, 0);
+}
+
+namespace {
+
+// Without a collector, a match must not allocate or visit another field.
+std::optional<std::string_view> find_paths_below(pq::FileMetaData const& meta,
+                                                 std::size_t parent,
+                                                 std::string& path,
+                                                 std::unordered_set<std::string_view> const& names,
+                                                 std::unordered_set<std::string_view>* found)
+{
+  auto const length = path.size();
+  for (auto const child : children(meta, parent)) {
+    path.push_back('.');
+    path.append(meta.schema[child].name);
+    if (auto const name = names.find(std::string_view(path)); name != names.end()) {
+      if (!found) return *name;
+      found->insert(*name);
+    }
+    if (auto match = find_paths_below(meta, child, path, names, found)) return match;
+    path.resize(length);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string_view> find_nested_paths(pq::FileMetaData const& meta,
+                                                  std::unordered_set<std::string_view> const& names,
+                                                  std::unordered_set<std::string_view>* found)
+{
+  if (names.empty()) return std::nullopt;
+  std::string path;
+  for (auto const root : root_children(meta)) {
+    path.assign(meta.schema[root].name);
+    if (auto match = find_paths_below(meta, root, path, names, found)) return match;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::unordered_set<std::string_view> nested_field_paths_among(
+  pq::FileMetaData const& meta, std::unordered_set<std::string_view> const& names)
+{
+  std::unordered_set<std::string_view> found;
+  find_nested_paths(meta, names, &found);
+  return found;
+}
+
+std::optional<std::string_view> first_nested_field_path_among(
+  pq::FileMetaData const& meta, std::unordered_set<std::string_view> const& names)
+{
+  return find_nested_paths(meta, names, nullptr);
+}
+
+bool names_nested_field(pq::FileMetaData const& meta, std::string_view name)
+{
+  return first_nested_field_path_among(meta, {name}).has_value();
+}
+
+duckdb::LogicalType root_child_decoded_type(pq::FileMetaData const& meta,
+                                            std::size_t schema_index,
+                                            std::span<uint8_t const> original_logical_annotations)
+{
+  return map_subtree(meta, schema_index, true, original_logical_annotations);
 }
 
 }  // namespace sirius::io::parquet_helpers

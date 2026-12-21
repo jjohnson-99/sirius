@@ -76,13 +76,18 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
 //! consumer without a task ranks at the latest scheduler priority among its unfinished
 //! producers (see `task_creator::compute_pipeline_priorities`; lower runs first), or -1 if there
 //! are none. FULL and PARTIAL ports count, since the planner feeds a join through PARTIAL CONCAT
-//! ports. PIPELINE ports, which are consumed as data arrives, and PARTIAL inputs their consumer
-//! streams (`sirius_physical_operator::streams_partial_input`: a UNION's arms, REPLICATE's
-//! planned batches), do not. A join whose inputs have not been produced yet thus spills before
+//! ports. PIPELINE ports, which are consumed as data arrives, and ports whose
+//! `port_residency_policy::consumed_as_it_arrives` says so (a UNION's arms, REPLICATE's planned
+//! batches), do not. A join whose inputs have not been produced yet thus spills before
 //! the input of a pipeline whose only producer is about to finish. The rank follows the dispatch
 //! order, not task durations, so it only approximates when the consumer actually runs. Ties, and
 //! repositories not created from @p wirings (rank -1), go in descending `(operator_id, port_id)`,
 //! the reverse of the manager's order.
+//!
+//! A port's `port_residency_policy::downgrade_priority` comes before the rank: a repository with a
+//! higher priority goes before every repository with a lower one, and the rank orders repositories
+//! of equal priority. The default priority is 0, which a repository not created from @p wirings
+//! also has, so a query whose operators set none is ordered by rank alone.
 //!
 //! Call after `task_creator::prepare_for_query`: the producers' priorities are read here, on the
 //! calling thread. The function computes each consumer's rank once per call, holds only weak

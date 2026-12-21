@@ -22,12 +22,16 @@
 #include <rmm/device_buffer.hpp>
 
 #include <cuda/memory_resource>
+#include <cuda/stream_ref>
 
 #include <api/simpatico_codegen.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <vector>
 
 namespace sirius {
@@ -37,8 +41,8 @@ namespace sirius {
 /// payload buffer owns the backing memory). Intended solely for read_compressed_table_from_memory
 /// so the reconstructed leaf channels reference slices of the payload without copying.
 ///
-/// The advance cursor is held BY POINTER, not by value: rmm's device_async_resource_ref copies
-/// the resource by value on each allocation, so an inline cursor would reset to 0 every call
+/// The advance cursor is held BY POINTER, not by value: buffers can copy the resource behind
+/// a `cuda::mr::device_resource_ref`, so an inline cursor would reset to 0 every call
 /// (every leaf would alias offset 0). The cursor lives in the owning compressed_device_blob and
 /// is shared across all copies.
 struct slab_memory_resource {
@@ -140,6 +144,18 @@ struct compressed_device_blob {
                        });
     return it != slices.end() && it->header_offset == header_offset ? &*it : nullptr;
   }
+
+  /// simpatico::fused_encoding_of column @p column of `table`, for a Meld unit reading it where
+  /// it lies, or null where Meld cannot. Worked out on @p stream the first time it is asked for
+  /// and kept, since the chunk does not change once pinned.
+  [[nodiscard]] std::shared_ptr<simpatico::fused_column_encoding const> fused_encoding(
+    std::size_t column, ::cuda::stream_ref stream) const;
+
+ private:
+  mutable std::mutex _fused_encodings_mutex;
+  /// One per column of `table`, empty until fused_encoding is asked for the column.
+  mutable std::vector<std::optional<std::shared_ptr<simpatico::fused_column_encoding const>>>
+    _fused_encodings;
 };
 
 }  // namespace sirius

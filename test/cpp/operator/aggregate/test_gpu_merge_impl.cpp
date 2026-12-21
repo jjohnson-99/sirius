@@ -805,21 +805,10 @@ TEST_CASE("Grouped merge aggregate with invalid input", "[operator][merge_groupe
                                                      cudf::data_type{cudf::type_id::INT64}};
   std::vector<int> group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> aggregates = {cudf::aggregation::Kind::MIN};
-  std::vector<int> aggregate_idx                  = {1};
 
-  // Invalid input: less than two input batches
-  auto input = create_batches_with_local_grouped_agg_result(num_batches,
-                                                            num_base_input_rows,
-                                                            column_types,
-                                                            group_idx,
-                                                            aggregates,
-                                                            aggregate_idx,
-                                                            *mem_space);
+  // Invalid input: no input batch
   {
     std::vector<read_only_data_batch> ro;
-    for (auto& b : input.batches) {
-      ro.push_back(b->to_read_only());
-    }
     REQUIRE_THROWS_AS(
       gpu_merge_impl::merge_grouped_aggregate(
         ro, group_idx.size(), aggregates, 0, {}, cudf::get_default_stream(), *mem_space),
@@ -1118,10 +1107,9 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
 TEST_CASE("Grouped aggregate carries columns beside an M2 state",
           "[operator][merge_grouped_agg][distinct]")
 {
-  // M2 sorts the local input by key, and the merge's MERGE_M2 runs on cuDF's sort path. The keys
-  // interleave, and 24 rows give each key 8, so each group starts at sorted index 0, 8 or 16, whose
-  // input rows hold keys 0, 2 and 1: a sorted index read as an input row gathers another group's
-  // row.
+  // The keys interleave, and 24 rows give each key 8, so if a key sort were reintroduced, each
+  // group's sorted start index 0, 8 or 16 would hold keys 0, 2 and 1 as input rows: a sorted
+  // index read as an input row would gather another group's row.
   auto* mem_space                                       = get_shared_mem_space();
   std::vector<int> const group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> const aggregates = {cudf::aggregation::Kind::M2};

@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-// sirius
 #include "cudf/compute_column_compat.hpp"
 
 #include <cudf/cudf_utils.hpp>
@@ -38,9 +37,8 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-// rmm
-#include <rmm/resource_ref.hpp>
-
+// cuda
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
@@ -147,7 +145,7 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_result::release_col
 
 expression_evaluator::expression_evaluator(
   duckdb::vector<std::unique_ptr<sirius::ast::node>> const& expressions,
-  rmm::device_async_resource_ref resource_ref,
+  ::cuda::mr::device_resource_ref resource_ref,
   ::cuda::stream_ref stream,
   expression_query_policy policy,
   std::size_t min_ast_size,
@@ -168,7 +166,7 @@ expression_evaluator::expression_evaluator(
 
 expression_evaluator::expression_evaluator(
   sirius::ast::node const& expression,
-  rmm::device_async_resource_ref resource_ref,
+  ::cuda::mr::device_resource_ref resource_ref,
   ::cuda::stream_ref stream,
   expression_query_policy policy,
   std::size_t min_ast_size,
@@ -186,7 +184,7 @@ expression_evaluator::expression_evaluator(
 
 expression_evaluator::expression_evaluator(
   sirius::ast::node const* expression,
-  rmm::device_async_resource_ref resource_ref,
+  ::cuda::mr::device_resource_ref resource_ref,
   ::cuda::stream_ref stream,
   expression_query_policy policy,
   std::size_t min_ast_size,
@@ -204,7 +202,7 @@ expression_evaluator::expression_evaluator(
 
 expression_evaluator::expression_evaluator(
   filter_set_predicate filters,
-  rmm::device_async_resource_ref resource_ref,
+  ::cuda::mr::device_resource_ref resource_ref,
   ::cuda::stream_ref stream,
   expression_query_policy policy,
   std::size_t min_ast_size,
@@ -223,7 +221,7 @@ expression_evaluator::expression_evaluator(
 
 expression_evaluator::expression_evaluator(
   std::vector<sirius::ast::node const*> expressions,
-  rmm::device_async_resource_ref resource_ref,
+  ::cuda::mr::device_resource_ref resource_ref,
   ::cuda::stream_ref stream,
   expression_query_policy policy,
   std::size_t min_ast_size,
@@ -520,8 +518,12 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_vi
   }
 
   // With short-circuiting on, a condition whose eager evaluation raises is retried row-selectively.
+  // So is a Filter Set.
   bool const retry_selectively = _short_circuit && position == nvrtc::operand_position::condition;
   auto const evaluate_root     = [&](sirius::ast::node const& expr) {
+    if (position == nvrtc::operand_position::filter_set) {
+      return evaluate_filter_set_predicate(expr);
+    }
     return retry_selectively ? evaluate_predicate(expr)
                                  : evaluate(expr, evaluation_mode::MATERIALIZE, position);
   };

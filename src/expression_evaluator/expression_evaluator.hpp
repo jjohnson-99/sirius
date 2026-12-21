@@ -26,21 +26,20 @@
 #include <expression_evaluator/query_caches.hpp>
 
 // cudf
-#include "cudf/ast_compat.hpp"
-
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
 #include <variant>
 
-// rmm
-#include <rmm/resource_ref.hpp>
-
+// cuda
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 // standard library
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -82,13 +81,13 @@ class expression_evaluator {
  public:
   static constexpr std::size_t default_min_ast_size = 2;
   /// All-constant IN lists longer than this use a `cudf::contains` lookup under every strategy
-  /// instead of a chain of equality comparisons. Each list entry is a separate input of the cuDF
-  /// JIT kernel, and NVRTC fails to compile kernels with a few hundred inputs.
+  /// instead of a chain of equality comparisons, which is faster for long lists and keeps the cuDF
+  /// JIT kernel's input count, and so its compile time, small.
   static constexpr std::size_t max_ast_in_list_size = 16;
   /// Under AST_JIT, a subtree that lowers to more cuDF AST operators than this does not become one
   /// AST: its operands are evaluated separately, each as its own AST when it fits, and combined
   /// with unary/binary kernels. Every operand of an AST is a separate input of the cuDF JIT
-  /// kernel, and NVRTC fails to compile kernels with a few hundred inputs.
+  /// kernel, so this bounds the kernel's size and compile time.
   static constexpr std::size_t max_ast_jit_op_count = 128;
 
   /**
@@ -248,7 +247,7 @@ class expression_evaluator {
    * operators).
    *
    * @param expressions The expressions to evaluate.
-   * @param resource_ref The rmm::device_async_resource_ref to pass to cuDF APIs for allocations.
+   * @param resource_ref The ::cuda::mr::device_resource_ref to pass to cuDF APIs for allocations.
    * @param stream The ::cuda::stream_ref in which to evaluate any cuDF operations.
    * @param policy Expression strategy and regex JIT policy, copied from the query snapshot.
    * Standalone callers use fixed defaults; SQL execution passes its policy explicitly.
@@ -263,18 +262,18 @@ class expression_evaluator {
    */
   expression_evaluator(
     duckdb::vector<std::unique_ptr<sirius::ast::node>> const& expressions,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
    * @brief Construct a expression_evaluator with the given expression (for FILTER operators).
    *
    * @param expression The expressions to evaluate.
-   * @param resource_ref The rmm::device_async_resource_ref to pass to cuDF APIs for allocations.
+   * @param resource_ref The ::cuda::mr::device_resource_ref to pass to cuDF APIs for allocations.
    * @param stream The ::cuda::stream_ref in which to evaluate any cuDF operations.
    * @param policy Expression strategy and regex JIT policy, copied from the query snapshot.
    * Standalone callers use fixed defaults; SQL execution passes its policy explicitly.
@@ -289,11 +288,11 @@ class expression_evaluator {
    */
   expression_evaluator(
     sirius::ast::node const& expression,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
@@ -308,11 +307,11 @@ class expression_evaluator {
    */
   expression_evaluator(
     sirius::ast::node const* expression,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
@@ -322,7 +321,10 @@ class expression_evaluator {
    * skipping row groups by zone map, so no order of the AND's operands is DuckDB's. Under
    * `NVRTC_JIT` a filter therefore raises Overflow Poison only on the rows that no other filter of
    * the set excludes, in whatever order the filters are written; an AND directly under the
-   * predicate's AND belongs to the set. The other strategies evaluate the predicate like any other.
+   * predicate's AND belongs to the set. A filter whose operation throws an error is evaluated
+   * again on the rows the other filters keep, so the error is raised only if every order of the
+   * filters raises it. Within one filter DuckDB keeps the written order, so an OR raises such an
+   * error only for the rows its earlier operands leave undecided.
    * select(), select_with_survivors() and evaluate() all evaluate the predicate this way, and only
    * the truth of each row of evaluate()'s column is meaningful.
    *
@@ -336,11 +338,11 @@ class expression_evaluator {
    */
   explicit expression_evaluator(
     filter_set_predicate filters,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
@@ -358,11 +360,11 @@ class expression_evaluator {
    */
   expression_evaluator(
     std::vector<sirius::ast::node const*> expressions,
-    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
-    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
-    expression_query_policy policy              = {},
-    std::size_t min_ast_size                    = default_min_ast_size,
-    bool like_swar_fastpath                     = false,
+    ::cuda::mr::device_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                    = cudf::get_default_stream(),
+    expression_query_policy policy               = {},
+    std::size_t min_ast_size                     = default_min_ast_size,
+    bool like_swar_fastpath                      = false,
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
@@ -424,7 +426,8 @@ class expression_evaluator {
    * An operand then raises no error for a row that an earlier operand decided. DuckDB keeps the
    * plan's operand order whenever an operand can raise, so this matches DuckDB for a predicate in
    * plan order, such as a FILTER operator's. DuckDB's scans order their filters by cost, so scans
-   * leave it off and construct the evaluator from a filter_set_predicate instead.
+   * leave it off and construct the evaluator from a filter_set_predicate instead, which keeps
+   * the written order only within one filter.
    *
    * This covers the errors an operation throws. The Overflow Poison of an `NVRTC_JIT` kernel
    * follows the same rows without it, through Poison Scopes.
@@ -502,7 +505,7 @@ class expression_evaluator {
 
   std::vector<sirius::ast::node const*> _ast_expressions;  ///< The AST expressions to evaluate
   const expression_query_policy _policy;  ///< Immutable policy retained for every evaluation
-  rmm::device_async_resource_ref _mr;  ///< The allocator to pass to cudf APIs for any allocations
+  ::cuda::mr::device_resource_ref _mr;  ///< The allocator to pass to cudf APIs for any allocations
   ::cuda::stream_ref _stream{
     cudaStream_t{}};          ///< The stream in which to evaluate any cuDF operations
   std::size_t _min_ast_size;  ///< The minimum number of nodes in an AST tree before we switch from
@@ -720,6 +723,11 @@ class expression_evaluator {
     std::function<std::unique_ptr<cudf::column>()> const& selective,
     bool eager_is_exact = true);
 
+  /// Runs @p evaluation and returns the row-dependent error it raises, one of those that
+  /// with_selective_retry() lists, or null when it returns. Other exceptions propagate.
+  [[nodiscard]] static std::exception_ptr row_dependent_error(
+    std::function<void()> const& evaluation);
+
   /**
    * @brief Evaluates @p expr on the rows of the input where @p selection is true.
    *
@@ -782,6 +790,21 @@ class expression_evaluator {
    */
   evaluate_result evaluate_predicate(sirius::ast::node const& expr);
   std::unique_ptr<cudf::column> evaluate_conjunction_selectively(
+    sirius::ast::conjunction const& expr);
+
+  /**
+   * @brief Evaluates @p expr in MATERIALIZE mode as the predicate of a Filter Set.
+   *
+   * An AND or OR at the top evaluates eagerly. If that raises a row-dependent error, an OR, which
+   * is one filter, evaluates as evaluate_predicate() does. An AND evaluates its filters one after
+   * another, each as a predicate on the rows the earlier ones kept, and puts off a filter that
+   * raises until the others have run: DuckDB runs the filters in an order the plan does not show,
+   * so the error stands only if every order raises it. Any other node evaluates as usual. The
+   * result is true for the rows that pass, and may read false where a value-context AND or OR
+   * reads NULL.
+   */
+  evaluate_result evaluate_filter_set_predicate(sirius::ast::node const& expr);
+  std::unique_ptr<cudf::column> evaluate_filter_set_selectively(
     sirius::ast::conjunction const& expr);
 
   // Return a cached strict numeric restoration for one input reference. MATERIALIZE mode receives

@@ -18,7 +18,10 @@
 
 #include "cudf/cudf_utils.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
@@ -32,6 +35,8 @@
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_window.hpp"
+#include "op/sirius_physical_window_index.hpp"
+#include "op/window/aggregate_types.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
 
@@ -276,11 +281,123 @@ bool covers_whole_partition(duckdb::BoundWindowExpression const& expression)
           expression.WindowEnd() == WindowBoundary::CURRENT_ROW_RANGE);
 }
 
+std::optional<duckdb::Value> retained_numeric_literal(duckdb::ParsedExpression const& expr)
+{
+  duckdb::ParsedExpression const* cur = &expr;
+  while (cur->GetExpressionClass() == duckdb::ExpressionClass::CAST) {
+    auto const& cast = cur->Cast<duckdb::CastExpression>();
+    if (cast.IsTryCast()) { return std::nullopt; }
+    cur = &cast.Child();
+  }
+  if (cur->GetExpressionClass() != duckdb::ExpressionClass::CONSTANT) { return std::nullopt; }
+  auto v = cur->Cast<duckdb::ConstantExpression>().GetLiteral().ToValue();
+  return (!v.IsNull() && v.type().IsNumeric()) ? std::optional{std::move(v)} : std::nullopt;
+}
+
+/// Extract a non-negative scalar `RANGE` offset in the unit of `OrderBy()[0]`'s bound type.
+op::frame_range_offset translate_range_offset(duckdb::BoundWindowExpression const& expression,
+                                              duckdb::WindowBoundary boundary,
+                                              duckdb::Expression const* endpoint,
+                                              bool is_start)
+{
+  using duckdb::LogicalTypeId;
+  if (expression.OrderBy().size() != 1) {
+    decline("RANGE offset frame requires a single ORDER BY expression");
+  }
+  auto const& order_node     = expression.OrderBy()[0];
+  auto const& order_col_type = order_node.expression->GetReturnType();
+  auto const& orig_order_t   = expression.SQLRangeOrderType();
+  if (!is_supported_order_key(order_col_type) || orig_order_t.IsUnsigned()) {
+    decline("unsupported RANGE order key");
+  }
+  if (orig_order_t.id() == LogicalTypeId::DECIMAL &&
+      (order_col_type.id() != LogicalTypeId::DECIMAL ||
+       (duckdb::DecimalType::GetWidth(order_col_type) -
+        duckdb::DecimalType::GetScale(order_col_type)) <
+         (duckdb::DecimalType::GetWidth(orig_order_t) -
+          duckdb::DecimalType::GetScale(orig_order_t)))) {
+    decline("lossy DECIMAL coercion on RANGE order key");
+  }
+
+  bool const preceding = (boundary == duckdb::WindowBoundary::EXPR_PRECEDING_RANGE);
+  auto const& origin =
+    is_start ? expression.SQLRangeStartBoundary() : expression.SQLRangeEndBoundary();
+  auto const original_order =
+    duckdb::WindowRangeCast::Match(*order_node.expression, expression.SQLRangeOrderCasts());
+  if (!origin || !endpoint || !original_order || origin->boundary != boundary ||
+      origin->direction != order_node.type) {
+    decline("missing or mismatched RANGE boundary metadata");
+  }
+
+  duckdb::Value val;
+  if (auto const matched = origin->Match(*endpoint, *original_order)) {
+    if (matched->GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) {
+      decline("non-constant frame offset");
+    }
+    val = matched->Cast<duckdb::BoundConstantExpression>().GetValue();
+  } else if (auto const& retained =
+               is_start ? expression.SQLRangeStart() : expression.SQLRangeEnd();
+             retained) {
+    auto lit = retained_numeric_literal(*retained);
+    if (!lit) { decline("non-constant frame offset"); }
+    val = std::move(*lit);
+  } else {
+    decline("non-constant frame offset");
+  }
+  if (val.IsNull()) { decline("NULL RANGE frame offset"); }
+
+  __int128_t delta = 0;
+  if (order_col_type.id() == LogicalTypeId::DATE) {
+    if (val.type() != duckdb::LogicalType::INTEGER) { decline("RANGE date offset mismatch"); }
+    delta = duckdb::IntegerValue::Get(val);
+  } else if (order_col_type.IsTemporal()) {
+    duckdb::interval_t iv{};
+    if (val.type().id() == LogicalTypeId::INTERVAL) {
+      iv = duckdb::IntervalValue::Get(val);
+    } else if (val.type() == duckdb::LogicalType::INTEGER) {
+      iv = {0, duckdb::IntegerValue::Get(val), 0};
+    } else {
+      decline("unsupported RANGE timestamp offset");
+    }
+    if (iv.months != 0) { decline("calendar month INTERVAL in RANGE offset"); }
+    __int128_t const total_us =
+      __int128_t{iv.days} * duckdb::Interval::MICROS_PER_DAY + __int128_t{iv.micros};
+    if (total_us < 0) { decline("negative frame offset"); }
+    if (order_col_type.id() == LogicalTypeId::TIMESTAMP) {
+      delta = total_us;
+    } else if (order_col_type.id() == LogicalTypeId::TIMESTAMP_NS &&
+               total_us <= std::numeric_limits<__int128_t>::max() / 1'000) {
+      delta = total_us * 1'000;
+    } else {
+      decline("unsupported RANGE timestamp offset");
+    }
+  } else if (order_col_type.IsIntegral() || order_col_type.id() == LogicalTypeId::DECIMAL) {
+    if (val.type().IsUnsigned() ||
+        (!val.type().IsIntegral() && val.type().id() != LogicalTypeId::DECIMAL)) {
+      decline("unsupported RANGE numeric offset");
+    }
+    if (val.type().id() == LogicalTypeId::DECIMAL &&
+        order_col_type.id() == LogicalTypeId::DECIMAL &&
+        duckdb::DecimalType::GetScale(val.type()) > duckdb::DecimalType::GetScale(order_col_type)) {
+      decline("RANGE decimal offset scale mismatch");
+    }
+    auto const cast_val = val.DefaultTryCastAs(order_col_type);
+    if (!cast_val) { decline("RANGE frame offset exceeds key type"); }
+    auto const h = duckdb::IntegralValue::Get(*cast_val);
+    delta        = (static_cast<__int128_t>(h.upper) << 64) | static_cast<__int128_t>(h.lower);
+  } else {
+    decline("unsupported RANGE order key");
+  }
+
+  if (delta < 0) { decline("negative frame offset"); }
+  return {delta, preceding};
+}
+
 /**
  * @brief Translate the frame of @p expression, or decline it.
  *
- * `ROWS` offsets must be non-negative `BIGINT` constants once DuckDB's optimizer has folded them.
- * `RANGE` offsets and `GROUPS` frames are declined.
+ * `ROWS` and `RANGE` offsets must fold to non-negative scalar constants; `GROUPS` frames are
+ * declined.
  */
 op::window_frame translate_frame(duckdb::BoundWindowExpression const& expression)
 {
@@ -317,7 +434,9 @@ op::window_frame translate_frame(duckdb::BoundWindowExpression const& expression
         return op::frame_row_offset{*rows, boundary == WindowBoundary::EXPR_PRECEDING_ROWS};
       }
       case WindowBoundary::EXPR_PRECEDING_RANGE:
-      case WindowBoundary::EXPR_FOLLOWING_RANGE: decline("RANGE frame offsets");
+      case WindowBoundary::EXPR_FOLLOWING_RANGE:
+        set_unit(op::frame_unit::range);
+        return translate_range_offset(expression, boundary, offset, is_start);
       case WindowBoundary::CURRENT_ROW_GROUPS:
       case WindowBoundary::EXPR_PRECEDING_GROUPS:
       case WindowBoundary::EXPR_FOLLOWING_GROUPS: decline("GROUPS frames");
@@ -375,16 +494,20 @@ struct classified_aggregate {
  * Aggregates whose frame covers the whole partition, with or without a window `ORDER BY`, are
  * evaluated without sorting: the order cannot change the result of these functions. Aggregates
  * that `runs_cumulatively` accepts are running aggregates, sorted within each hash bucket. Any
- * other frame needs a window `ORDER BY` and a `PARTITION BY`, and is translated by
- * `translate_frame`. A framed `SUM` or `AVG` over a `DECIMAL` wider than 18 digits is declined.
+ * other frame needs a window `ORDER BY` (and a `PARTITION BY` when @p allow_full_key_cuts is
+ * false), and is translated by `translate_frame`. A framed `SUM` or `AVG` over a `DECIMAL` wider
+ * than 18 digits is declined.
  */
-classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expression)
+classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expression,
+                                     bool allow_full_key_cuts)
 {
   auto const function = build_aggregate_function(expression);
   if (covers_whole_partition(expression)) { return {function, window_kind::whole_partition}; }
   if (expression.OrderBy().empty()) { decline("frame does not cover the whole partition"); }
   if (runs_cumulatively(function, expression)) { return {function, window_kind::cumulative}; }
-  if (expression.Partitions().empty()) { decline("framed window without PARTITION BY"); }
+  if (!allow_full_key_cuts && expression.Partitions().empty()) {
+    decline("framed window without PARTITION BY");
+  }
   // The framed evaluator sums a frame in a 128 bit accumulator with no overflow detection, and
   // checks only the result against DECIMAL(38). A frame of three or more DECIMAL128 values can
   // wrap to a value that passes that check, so such a SUM or AVG is declined. Narrower arguments
@@ -402,7 +525,7 @@ classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expres
 
 // One window expression, validated, with the function it computes and its kind.
 struct classified_expression {
-  duckdb::idx_t index;
+  std::size_t index;
   duckdb::BoundWindowExpression const* expression;
   std::variant<aggregate_id, op::ranking_function, framed_function> function;
   window_kind kind;
@@ -415,11 +538,12 @@ struct classified_expression {
  * @throws duckdb::NotImplementedException if an expression is not a bound window expression or is
  * not a ranking function or aggregate that `build_ranking` or `build_aggregate` accepts.
  */
-std::vector<classified_expression> classify_window_expressions(duckdb::LogicalWindow const& window)
+std::vector<classified_expression> classify_window_expressions(duckdb::LogicalWindow const& window,
+                                                               bool allow_full_key_cuts)
 {
   std::vector<classified_expression> result;
   result.reserve(window.expressions.size());
-  for (duckdb::idx_t i = 0; i < window.expressions.size(); ++i) {
+  for (std::size_t i = 0; i < window.expressions.size(); ++i) {
     auto const& bound = *window.expressions[i];
     if (bound.GetExpressionClass() != duckdb::ExpressionClass::BOUND_WINDOW) {
       decline("expected a bound window expression");
@@ -429,7 +553,7 @@ std::vector<classified_expression> classify_window_expressions(duckdb::LogicalWi
       result.push_back({i, &expression, *ranking, window_kind::ranking});
       continue;
     }
-    auto aggregate = build_aggregate(expression);
+    auto aggregate = build_aggregate(expression, allow_full_key_cuts);
     std::visit(
       [&](auto const& function) { result.push_back({i, &expression, function, aggregate.kind}); },
       aggregate.function);
@@ -481,7 +605,7 @@ op::whole_partition_plan plan_aggregate_evaluation(window_plan const& plan)
 {
   std::vector<cudf::data_type> types(plan.prepared_types.size(),
                                      cudf::data_type{cudf::type_id::EMPTY});
-  auto const read = [&](duckdb::idx_t slot) {
+  auto const read = [&](std::size_t slot) {
     auto const type = sirius::get_cudf_type(sirius::from_duckdb(plan.prepared_types[slot]));
     if (!type) { decline("key or argument type"); }
     types[slot] = *type;
@@ -509,7 +633,7 @@ op::framed_window_plan plan_framed_evaluation(window_plan const& plan)
 {
   std::vector<cudf::data_type> types(plan.prepared_types.size(),
                                      cudf::data_type{cudf::type_id::EMPTY});
-  auto const read = [&](duckdb::idx_t slot) {
+  auto const read = [&](std::size_t slot) {
     auto const type = sirius::get_cudf_type(sirius::from_duckdb(plan.prepared_types[slot]));
     if (!type) { decline("key or argument type"); }
     types[slot] = *type;
@@ -520,7 +644,7 @@ op::framed_window_plan plan_framed_evaluation(window_plan const& plan)
     keys.push_back(read(slot));
   }
   for (auto const slot : plan.order.columns) {
-    read(static_cast<duckdb::idx_t>(slot));
+    read(static_cast<std::size_t>(slot));
   }
   std::vector<op::framed_aggregate> aggregates;
   for (auto const& expression : plan.framed) {
@@ -539,7 +663,8 @@ op::framed_window_plan plan_framed_evaluation(window_plan const& plan)
 // results of the stages below it. The output is the input followed by the results of `stage`.
 window_plan plan_window_stage(duckdb::LogicalWindow const& window,
                               std::span<classified_expression const> stage,
-                              duckdb::vector<duckdb::LogicalType> const& input_types)
+                              duckdb::vector<duckdb::LogicalType> const& input_types,
+                              bool allow_full_key_cuts)
 {
   if (window.children.size() != 1 || stage.empty()) {
     decline("expected one child and at least one expression");
@@ -553,7 +678,7 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
       input_types.size() < child_width) {
     decline("output width");
   }
-  for (duckdb::idx_t i = 0; i < child_width; ++i) {
+  for (std::size_t i = 0; i < child_width; ++i) {
     if (window.types[i] != input_types[i]) { decline("input column mapping"); }
   }
   for (auto const& entry : stage) {
@@ -566,7 +691,7 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
   // and DuckDB prunes every original input column. It is hidden from the SQL output.
   duckdb::BoundConstantExpression count_all_argument(duckdb::Value::INTEGER(1));
   std::vector<duckdb::Expression const*> hidden;
-  auto prepare = [&](duckdb::Expression const& expression) -> duckdb::idx_t {
+  auto prepare = [&](duckdb::Expression const& expression) -> std::size_t {
     if (expression.IsVolatile()) { decline("volatile key or argument"); }
     if (expression.GetExpressionType() == duckdb::ExpressionType::BOUND_REF) {
       auto const& ref = expression.Cast<duckdb::BoundReferenceExpression>();
@@ -600,7 +725,7 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
   plan.kind = stage.front().kind;
   if (plan.kind != window_kind::whole_partition) { plan_window_order(plan, first, prepare); }
 
-  for (duckdb::idx_t i = 0; i < stage.size(); ++i) {
+  for (std::size_t i = 0; i < stage.size(); ++i) {
     auto const& entry      = stage[i];
     auto const& expression = *entry.expression;
     auto const output_slot = plan.input_width + i;
@@ -637,17 +762,22 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
   if (plan.kind == window_kind::whole_partition) {
     plan.aggregate_plan = plan_aggregate_evaluation(plan);
   }
-  if (!plan.framed.empty()) { plan.framed_plan = plan_framed_evaluation(plan); }
+  if (!plan.framed.empty()) {
+    plan.framed_plan = plan_framed_evaluation(plan);
+    plan.cut_mode =
+      allow_full_key_cuts ? op::framed_cut_mode::full_key : op::framed_cut_mode::partition_keys;
+  }
   return plan;
 }
 
 }  // namespace
 
-window_plan plan_window(duckdb::LogicalWindow const& window)
+window_plan plan_window(duckdb::LogicalWindow const& window, bool allow_full_key_cuts)
 {
-  auto const stages = split_window_into_stages(classify_window_expressions(window));
+  auto const stages =
+    split_window_into_stages(classify_window_expressions(window, allow_full_key_cuts));
   if (stages.size() != 1) { decline("expressions that need more than one window stage"); }
-  return plan_window_stage(window, stages.front(), window.children[0]->types);
+  return plan_window_stage(window, stages.front(), window.children[0]->types, allow_full_key_cuts);
 }
 
 namespace {
@@ -671,7 +801,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> prepare_window_input(
     throw duckdb::InternalException("Window preparation schema does not match its child");
   }
   auto prepared = sirius::from_duckdb_vec(plan.prepared_types);
-  for (duckdb::idx_t i = 0; i < plan.input_width; ++i) {
+  for (std::size_t i = 0; i < plan.input_width; ++i) {
     if (child->types[i] != prepared[i]) {
       throw duckdb::InternalException("Window child type mismatch");
     }
@@ -701,7 +831,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_input(
 
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,
-  std::vector<duckdb::idx_t> const& partition_slots,
+  std::vector<std::size_t> const& partition_slots,
   std::size_t estimated_cardinality,
   uint64_t hash_partition_bytes)
 {
@@ -714,7 +844,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
   keys.reserve(partition_slots.size());
   for (auto slot : partition_slots) {
     if (slot >= prepared.size() ||
-        slot > static_cast<duckdb::idx_t>(std::numeric_limits<cudf::size_type>::max())) {
+        slot > static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max())) {
       throw duckdb::NotImplementedException("Window partition slot exceeds the native index range");
     }
     keys.push_back(static_cast<cudf::size_type>(slot));
@@ -749,17 +879,22 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
 
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,
-  std::vector<duckdb::idx_t> const& partition_slots,
+  std::vector<std::size_t> const& partition_slots,
   op::window_order const& order,
   std::size_t estimated_cardinality,
-  sort_exchange_options options)
+  sort_exchange_options options,
+  std::shared_ptr<op::window_range_index> range_index,
+  std::vector<std::optional<cudf::data_type>> restore_keys)
 {
   if (!child) { throw std::invalid_argument("Window exchange requires a prepared child"); }
-  if (partition_slots.empty()) {
+  if (options.split_equal_keys == op::split_equal_keys::no && partition_slots.empty()) {
     throw std::invalid_argument("Sorted window exchange requires a PARTITION BY");
   }
-  if (options.split_equal_keys != op::split_equal_keys::no) {
-    throw std::invalid_argument("Sorted window exchange cannot split equal keys across ranges");
+  if (options.split_equal_keys == op::split_equal_keys::no && range_index != nullptr) {
+    throw std::invalid_argument("Partition-cut window sort exchange does not use a range index");
+  }
+  if (partition_slots.empty() && order.columns.empty()) {
+    throw std::invalid_argument("Sorted window exchange requires at least one sort key");
   }
   if (order.directions.size() != order.columns.size() ||
       order.nulls.size() != order.columns.size()) {
@@ -767,7 +902,7 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   }
   auto const types = child->types;
   // The sort operators only read the slot of a reference. Its type is the carrier's.
-  auto const reference = [&](duckdb::idx_t slot) {
+  auto const reference = [&](std::size_t slot) {
     if (slot >= types.size()) {
       throw std::invalid_argument("Window sort key is outside its prepared schema");
     }
@@ -775,27 +910,44 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
                                                                slot);
   };
   duckdb::vector<duckdb::BoundOrderByNode> orders;
+  std::vector<cudf::size_type> group_cols;
+  group_cols.reserve(partition_slots.size());
   // Any fixed order of the partition keys makes equal keys adjacent.
   for (auto const slot : partition_slots) {
     orders.emplace_back(
       duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_FIRST, reference(slot));
+    group_cols.push_back(static_cast<cudf::size_type>(slot));
   }
   for (std::size_t i = 0; i < order.columns.size(); ++i) {
     if (order.columns[i] < 0) {
       throw std::invalid_argument("Window sort key is outside its prepared schema");
     }
     auto const sql_order = op::to_duckdb_order(order.directions[i], order.nulls[i]);
-    orders.emplace_back(sql_order.type,
-                        sql_order.null_order,
-                        reference(static_cast<duckdb::idx_t>(order.columns[i])));
+    orders.emplace_back(
+      sql_order.type, sql_order.null_order, reference(static_cast<std::size_t>(order.columns[i])));
   }
   duckdb::vector<std::size_t> identity(types.size());
   std::iota(identity.begin(), identity.end(), 0);
-  auto local_sort = duckdb::make_uniq<op::sirius_physical_order>(
+  auto const key_count = orders.size();
+  auto local_sort      = duckdb::make_uniq<op::sirius_physical_order>(
     types, std::move(orders), std::move(identity), estimated_cardinality);
   local_sort->children.push_back(std::move(child));
-  options.boundary_key_count = partition_slots.size();
-  return build_sort_exchange(std::move(local_sort), options);
+  if (options.split_equal_keys == op::split_equal_keys::no) {
+    options.boundary_key_count = partition_slots.size();
+  } else if (options.boundary_key_count && *options.boundary_key_count != key_count) {
+    throw std::invalid_argument(
+      "Full-key window sort exchange cannot cut on a shorter boundary prefix");
+  }
+  auto merge = build_sort_exchange(std::move(local_sort), options);
+  if (!range_index) { return merge; }
+  auto index_op = duckdb::make_uniq<op::sirius_physical_window_index>(
+    types,
+    estimated_cardinality,
+    op::window_key_spec{std::move(group_cols), order},
+    std::move(restore_keys),
+    std::move(range_index));
+  index_op->children.push_back(std::move(merge));
+  return index_op;
 }
 
 namespace {
@@ -820,7 +972,8 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_stage(
       std::move(prepared),
       bound_plan.input_width,
       *bound_plan.framed_plan,
-      estimated_cardinality);
+      estimated_cardinality,
+      bound_plan.cut_mode);
     framed->children.push_back(std::move(child));
     return framed;
   }
@@ -880,12 +1033,13 @@ duckdb::unique_ptr<op::sirius_physical_operator> sirius_physical_plan_generator:
   }
   // Plan every stage before the child. Planning the child can change the types of its logical
   // operator.
-  auto const stages      = split_window_into_stages(classify_window_expressions(window));
+  auto const stages =
+    split_window_into_stages(classify_window_expressions(window, allow_full_key_window_cuts));
   auto const child_width = window.children[0]->types.size();
   auto types             = window.children[0]->types;
   std::vector<window_plan> stage_plans;
   for (auto const& stage : stages) {
-    stage_plans.push_back(plan_window_stage(window, stage, types));
+    stage_plans.push_back(plan_window_stage(window, stage, types, allow_full_key_window_cuts));
     types = stage_plans.back().output_types;
   }
   auto result = create_plan(*window.children[0]);
@@ -893,21 +1047,21 @@ duckdb::unique_ptr<op::sirius_physical_operator> sirius_physical_plan_generator:
     result = build_window_stage(std::move(result), stage_plan, window.estimated_cardinality);
   }
   // The stages append their results in stage order. Restore the order of the window's expressions.
-  std::vector<duckdb::idx_t> source(window.expressions.size());
-  duckdb::idx_t next = 0;
+  std::vector<std::size_t> source(window.expressions.size());
+  std::size_t next = 0;
   for (auto const& stage : stages) {
     for (auto const& entry : stage) {
       source[entry.index] = child_width + next++;
     }
   }
   bool in_order = true;
-  for (duckdb::idx_t i = 0; i < source.size(); ++i) {
+  for (std::size_t i = 0; i < source.size(); ++i) {
     in_order &= source[i] == child_width + i;
   }
   if (in_order) { return result; }
   auto const output_types = sirius::from_duckdb_vec(window.types);
   duckdb::vector<std::unique_ptr<ast::node>> select;
-  for (duckdb::idx_t i = 0; i < output_types.size(); ++i) {
+  for (std::size_t i = 0; i < output_types.size(); ++i) {
     auto const slot = i < child_width ? i : source[i - child_width];
     select.push_back(
       std::make_unique<ast::node>(ast::reference{static_cast<uint32_t>(slot), output_types[i]}));

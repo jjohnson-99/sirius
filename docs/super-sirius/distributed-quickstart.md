@@ -2,8 +2,9 @@
 
 Three commands put the GPUs of several machines behind one SQL endpoint: a gateway, one node
 per GPU machine, and a client. The client runs plain SQL. The gateway sends each statement to
-every worker (one process per GPU), and worker 0 returns the result. The gateway only forwards:
-no process plans the query for the others ([Gateway, not coordinator](distributed-gateway.md#gateway-not-coordinator)).
+every worker (one process per GPU), and worker 0 returns the result. Every worker runs the whole
+statement, and for a read worker 0 decides the distributed plan for all of them
+([what the coordinator does](distributed-gateway.md#what-the-coordinator-does-and-what-it-leaves-to-the-workers)).
 How the gateway works is in
 [Distributed Gateway](distributed-gateway.md); how a query runs across workers is in
 [Distributed Execution](distributed-sirius.md).
@@ -316,8 +317,8 @@ The config was tuned at SF10000 on GB200 nodes with 4 workers each, and runs SF1
 `run.sql` creates a view per table and runs each query twice, here five queries:
 
 ```bash
-frac=0.000001                                           # Q11's fraction, 0.0001 / SF: this is SF100
-q=$CHECKOUT/test/tpch_performance/tpch_queries/orig
+# The TPC-H validation texts, with Q11's fraction (0.0001 / SF) set for SF100
+q=$(python3 "$CHECKOUT/test/performance/queries.py" render 100)
 {
   printf '.mode csv\n.timer on\n'
   for t in customer lineitem nation orders part partsupp region supplier; do
@@ -326,7 +327,7 @@ q=$CHECKOUT/test/tpch_performance/tpch_queries/orig
   for n in 1 3 6 11 12; do                              # $(seq 1 22) for all
     for run in 1 2; do
       echo "SELECT 'Q$n run $run' AS marker;"
-      sed "s/\* 0\.00001$/* $frac/" "$q/q$n.sql"        # only Q11 has that line
+      cat "$q/q$n.sql"
     done
   done
   echo "FROM sirius_gateway_status();"                  # every worker up, no last_error
@@ -469,7 +470,7 @@ differing rows have the order-column values of the last row.
 | `client.txt`: `the gateway starts once 4 workers are registered ...; 3 are` | Fewer workers than `SIRIUS_GATEWAY_MIN_WORKERS` joined within `SIRIUS_GATEWAY_JOIN_WAIT`. `worker exited` in `node.out` means a worker dies at start (usually the config): read `/tmp/sirius_node_<user>_bench/worker_<port>/worker.log` |
 | The script was killed with `kill -9` | Its gateway and workers still run and hold the GPUs: [stop them](#stop-what-a-killed-run-left) |
 | Q3 or Q18 differ from the reference | A LIMIT tie, when the differing rows have the order-column values of the last row |
-| Q11 returns no or too few rows | `frac` in step 2 must be `0.0001 / SF` |
+| Q11 returns no or too few rows | `queries.py render` in step 2 must get the dataset's scale factor |
 
 ### Stop what a killed run left
 

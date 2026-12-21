@@ -6,7 +6,6 @@
  */
 
 #include "catch.hpp"
-#include "cudf/ast_compat.hpp"
 #include "cudf/parquet_metadata_compat.hpp"
 #include "io/parquet_helpers.hpp"
 #include "op/scan/parquet_materialize.hpp"
@@ -16,6 +15,7 @@
 #include "utils/test_validation_utility.hpp"
 #include "utils/utils.hpp"
 
+#include <cudf/ast/expressions.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
@@ -27,6 +27,8 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
+
+#include <cuda/memory_resource>
 
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/error.hpp>
@@ -660,10 +662,8 @@ TEST_CASE("hybrid scan bulk materialize applies the reader filter like read_parq
       {path.string(), path.string()}, {"l_orderkey", "l_quantity"}, filter.expression);
 
     auto source = cudf::io::datasource::create(path.string());
-    auto footer = read_parquet_footer(*source);
-    std::vector<cudf::host_span<std::uint8_t const>> footers(
-      2, cudf::host_span<std::uint8_t const>(footer->data(), footer->size()));
-    cudf::io::parquet::experimental::hybrid_scan_multifile reader{footers, options};
+    std::vector<cudf::io::parquet::FileMetaData> metadata(2, read_metadata(path));
+    cudf::io::parquet::experimental::hybrid_scan_multifile reader{std::move(metadata), options};
 
     auto const row_groups     = reader.all_row_groups(options);
     auto const [ranges, srcs] = reader.all_column_chunks_byte_ranges(row_groups, options);
@@ -776,7 +776,7 @@ struct bulk_run {
                                          f.options,
                                          supplied ? ranges_view{f.ranges} : ranges_view{},
                                          f.stream,
-                                         rmm::device_async_resource_ref{f.resource});
+                                         ::cuda::mr::device_resource_ref{f.resource});
       }))
   {
   }

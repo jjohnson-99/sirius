@@ -32,6 +32,8 @@
 
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
+
 #include <catch.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <op/replicate/gpu_replicate_impl.hpp>
@@ -480,7 +482,7 @@ TEST_CASE("gpu_replicate_impl - an expansion within both caps skips the cut kern
     rmm::mr::statistics_resource_adaptor stats{cuda::mr::any_resource<cuda::mr::device_accessible>{
       get_resource_ref(*get_default_gpu_space())}};
     auto const slices = replicate::plan_slices(
-      data, counts_column->view(), caps, default_stream(), rmm::device_async_resource_ref{stats});
+      data, counts_column->view(), caps, default_stream(), ::cuda::mr::device_resource_ref{stats});
     REQUIRE(slices.size() == 1);
     return stats.get_allocations_counter().total;
   };
@@ -522,11 +524,10 @@ TEST_CASE("gpu_replicate_impl - wide rows avoid redundant byte-cut scratch",
   cudf::table_view const data{{data_column->view()}};
   replicate::limits const caps{std::numeric_limits<cudf::size_type>::max(), max_bytes};
   auto mr = get_resource_ref(*get_default_gpu_space());
-  rmm::mr::statistics_resource_adaptor stats{
-    cuda::mr::any_resource<cuda::mr::device_accessible>{mr}};
+  rmm::mr::statistics_resource_adaptor stats{::cuda::mr::any_device_resource{mr}};
 
   auto const slices = replicate::plan_slices(
-    data, counts_column->view(), caps, default_stream(), rmm::device_async_resource_ref{stats});
+    data, counts_column->view(), caps, default_stream(), ::cuda::mr::device_resource_ref{stats});
 
   REQUIRE(slices.size() == static_cast<std::size_t>(copies));
   require_exact_tiling(slices, {copies}, {(std::int64_t{1} << 20) + 4}, caps);

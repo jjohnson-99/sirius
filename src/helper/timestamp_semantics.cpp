@@ -20,8 +20,10 @@
 #include <cudf/errc.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
-#include <cudf/transform.hpp>
+#include <cudf/transform_compat.hpp>
 #include <cudf/utilities/traits.hpp>
+
+#include <cuda/memory_resource>
 
 #include <helper/timestamp_semantics.hpp>
 #include <sirius/exception.hpp>
@@ -32,31 +34,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <variant>
 
 namespace sirius::temporal {
 
 namespace {
-
-// Detect the enumerator instead of a release number: the rename can appear in
-// different nightly builds within the same cuDF release.
-// Some system math headers define OVERFLOW; preserve that macro around the
-// legacy enumerator reference, even when that template branch is discarded.
-#pragma push_macro("OVERFLOW")
-#undef OVERFLOW
-template <typename ErrorCode>
-constexpr ErrorCode overflow_error_code()
-{
-  if constexpr (requires { ErrorCode::ARITHMETIC_OVERFLOW; }) {
-    return ErrorCode::ARITHMETIC_OVERFLOW;
-  } else {
-    return ErrorCode::OVERFLOW;
-  }
-}
-#pragma pop_macro("OVERFLOW")
-
-constexpr auto overflow_error = overflow_error_code<cudf::errc>();
 
 struct timestamp_precision {
   int64_t ticks_per_second;
@@ -79,7 +61,7 @@ constexpr std::optional<timestamp_precision> sub_day_precision(cudf::type_id id)
 
 std::unique_ptr<cudf::column> finite_mask(cudf::column_view const& input,
                                           ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          ::cuda::mr::device_resource_ref mr)
 {
   if (!cudf::is_timestamp(input.type())) {
     throw invalid_input_exception("Temporal finite mask requires a date or timestamp column");
@@ -117,7 +99,7 @@ bool has_checked_timestamp_cast(cudf::data_type source, cudf::data_type target)
 std::unique_ptr<cudf::column> cast_timestamp_checked(cudf::column_view const& input,
                                                      cudf::data_type target,
                                                      ::cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     ::cuda::mr::device_resource_ref mr)
 {
   if (!has_checked_timestamp_cast(input.type(), target)) {
     throw invalid_input_exception(
@@ -193,7 +175,7 @@ std::unique_ptr<cudf::column> date_arithmetic_checked(cudf::transform_input cons
                                                       date_arithmetic_operation operation,
                                                       cudf::size_type row_count,
                                                       ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr)
+                                                      ::cuda::mr::device_resource_ref mr)
 {
   using recipe          = date_arithmetic_operation;
   auto const date_type  = cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
@@ -202,30 +184,26 @@ std::unique_ptr<cudf::column> date_arithmetic_checked(cudf::transform_input cons
   auto const reversed   = operation == recipe::days_add_date;
   auto const difference = operation == recipe::date_difference;
   auto day_counts       = [&](cudf::transform_input const& input, cudf::data_type expected_type) {
-    return std::visit(
-      [&](auto const& view) -> cudf::transform_input {
-        using view_type       = std::decay_t<decltype(view)>;
-        constexpr bool scalar = std::is_same_v<view_type, cudf::scalar_column_view>;
-        if (view.type() != expected_type || (!scalar && view.size() != row_count)) {
-          throw internal_exception("[date_arithmetic] source type or shape mismatch");
-        }
-        if constexpr (scalar) {
-          return cudf::scalar_column_view{cudf::bit_cast(view.as_column_view(), int32_type)};
-        } else {
-          return cudf::bit_cast(view, int32_type);
-        }
-      },
-      input);
+    if (auto scalar = std::get_if<cudf::scalar_column_view>(&input);
+        scalar && scalar->type() == expected_type) {
+      return cudf::transform_input{
+        cudf::scalar_column_view{cudf::bit_cast(scalar->as_column_view(), int32_type)}};
+    }
+    if (auto column = std::get_if<cudf::column_view>(&input);
+        column && column->type() == expected_type && column->size() == row_count) {
+      return cudf::transform_input{cudf::bit_cast(*column, int32_type)};
+    }
+    throw internal_exception("[date_arithmetic] source type or shape mismatch");
   };
   auto date_ticks = day_counts(reversed ? right : left, date_type);
   auto days_ticks = day_counts(reversed ? left : right, difference ? date_type : int32_type);
   // transform skips rows with either input NULL and propagates their
   // validity. Infinity must be handled before invoking checked arithmetic.
   // Day counts below -infinity are out of range, as input and as result.
-  static std::string const offset_prefix = R"(
+  static std::string const offset_prefix  = R"(
 #include <cuda/numeric>
 
-__device__ cudf::errc date_offset(int32_t* out, int32_t date, int32_t days)
+extern "C" __device__ cudf::errc sirius_transform(int32_t* out, int32_t date, int32_t days)
 {
   constexpr int32_t infinity = 2147483647;
   if (date == infinity || date == -infinity) {
@@ -233,11 +211,10 @@ __device__ cudf::errc date_offset(int32_t* out, int32_t date, int32_t days)
     return cudf::errc::SUCCESS;
   }
   auto result = cuda::)";
-  static std::string const offset_suffix = std::string{R"((date, days);
+  static std::string const offset_suffix  = R"((date, days);
   if (date < -infinity || result.overflow || result.value <= -infinity ||
       result.value >= infinity) {
-    return cudf::errc::)"} + cudf::to_string(overflow_error) +
-                                           R"(;
+    return cudf::errc::ARITHMETIC_OVERFLOW;
   }
   *out = result.value;
   return cudf::errc::SUCCESS;
@@ -246,9 +223,10 @@ __device__ cudf::errc date_offset(int32_t* out, int32_t date, int32_t days)
   static std::string const add_udf        = offset_prefix + "add_overflow" + offset_suffix;
   static std::string const sub_udf        = offset_prefix + "sub_overflow" + offset_suffix;
   static std::string const difference_udf = R"(
-__device__ void date_difference(int64_t* out, int32_t left, int32_t right)
+extern "C" __device__ cudf::errc sirius_transform(int64_t* out, int32_t left, int32_t right)
 {
   *out = static_cast<int64_t>(left) - static_cast<int64_t>(right);
+  return cudf::errc::SUCCESS;
 }
 )";
   auto const& udf =
@@ -258,19 +236,10 @@ __device__ void date_difference(int64_t* out, int32_t left, int32_t right)
   try {
     cudf::transform_output const output{difference ? int64_type : int32_type,
                                         cudf::output_nullability::PRESERVE};
-    auto transformed = cudf::transform(udf,
-                                       cudf::udf_source_type::CUDA,
-                                       cudf::null_aware::NO,
-                                       std::nullopt,
-                                       inputs,
-                                       std::span(&output, 1),
-                                       {},
-                                       row_count,
-                                       stream,
-                                       mr);
-    result           = std::move(transformed->release().front());
+    result =
+      cudf_compat::transform(udf, cudf::null_aware::NO, inputs, output, row_count, stream, mr);
   } catch (cudf::evaluation_error const& error) {
-    if (error.error_code() != overflow_error) { throw; }
+    if (error.error_code() != cudf::errc::ARITHMETIC_OVERFLOW) { throw; }
     throw invalid_input_exception("Date out of range");
   }
   if (difference) { return result; }

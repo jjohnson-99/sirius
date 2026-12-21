@@ -16,7 +16,6 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
-#include <rmm/version_config.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -158,6 +157,38 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   REQUIRE(unsupported->GetError().find("row_group_size") != std::string::npos);
   REQUIRE_FALSE(std::filesystem::exists(root.path / "unsupported"));
   run_ok("DEALLOCATE unsupported_export");
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "A nonconstant LIMIT declines multipart COPY before export starts",
+                 "[parquet_export_gpu][integration][limit]")
+{
+  export_directory root;
+  run_ok("SET gpu_execution=false");
+  run_ok("CREATE TABLE export_limit AS SELECT i FROM range(10) t(i)");
+  run_ok("CHECKPOINT");
+  run_ok("SET gpu_execution=true");
+  auto sql = "COPY (SELECT * FROM export_limit LIMIT (3 + 0 * random())) TO " +
+             quote(root.path / "out") + " (FORMAT PARQUET, PER_THREAD_OUTPUT true)";
+
+  run_ok("SET enable_duckdb_fallback=false");
+  auto refused = con->Query(sql);
+  REQUIRE(refused->HasError());
+  REQUIRE(refused->GetErrorType() == duckdb::ExceptionType::NOT_IMPLEMENTED);
+  REQUIRE(refused->GetError().find("Streaming limit requires constant limit/offset") !=
+          std::string::npos);
+  REQUIRE_FALSE(std::filesystem::exists(root.path / "out"));
+
+  run_ok("SET enable_duckdb_fallback=true");
+  auto before = sirius::test::get_transparent_execution_stats(*con);
+  run_ok(sql);
+  auto after = sirius::test::get_transparent_execution_stats(*con);
+  sirius::test::require_transparent_execution_delta(before, after, 0, 1, 0);
+  REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks);
+  run_ok("SET gpu_execution=false");
+  auto rows = con->Query("SELECT * FROM read_parquet(" + quote(root.path / "out/*.parquet") + ")");
+  REQUIRE_FALSE(rows->HasError());
+  REQUIRE(rows->RowCount() == 3);
 }
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
@@ -1318,27 +1349,15 @@ TEST_CASE("Empty nested COPY avoids an excluded ambient GPU and restores the cal
   // Install only after runtime initialization, which may probe every visible GPU.
   // Any RMM allocation on excluded GPU0 during export is a regression.
   std::atomic<std::size_t> excluded_allocations{0};
-  rmm::mr::callback_memory_resource reject_excluded
-  {
-#if RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12)
+  rmm::mr::callback_memory_resource reject_excluded{
     [](::cuda::stream_ref, std::size_t, std::size_t, void* arg) -> void* {
-#else
-    [](std::size_t, ::cuda::stream_ref, void* arg) -> void* {
-#endif
       ++*static_cast<std::atomic<std::size_t>*>(arg);
       throw std::logic_error("Empty export allocated on excluded GPU0");
     },
-#if RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12)
-      [](::cuda::stream_ref, void*, std::size_t, std::size_t, void*) {},
-#else
-      [](void*, std::size_t, ::cuda::stream_ref, void*) {},
-#endif
-      &excluded_allocations
-  };
+    [](::cuda::stream_ref, void*, std::size_t, std::size_t, void*) {},
+    &excluded_allocations};
   auto previous =
-    rmm::mr::set_per_device_resource(rmm::cuda_device_id{0},
-                                     ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-                                       rmm::device_async_resource_ref{reject_excluded}});
+    rmm::mr::set_per_device_resource(rmm::cuda_device_id{0}, std::move(reject_excluded));
   absl::Cleanup restore_resource = [&] {
     rmm::mr::set_per_device_resource(rmm::cuda_device_id{0}, std::move(previous));
   };

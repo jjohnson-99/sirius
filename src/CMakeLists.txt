@@ -9,13 +9,16 @@ target_sources(
   PRIVATE ../sirius-duckdb/src/profiler/profiler_functions.cpp
           c_api/config.cpp
           c_api/context.cpp
+          c_api/execution.cpp
           c_api/object_store_config.cpp
           c_api/object_store_registry.cpp
+          c_api/prepare.cpp
           c_api/substrait.cpp
           config.cpp
           config_loading.cpp
           debug_utils.cpp
           pin_table.cpp
+          output/host_arrow_export.cpp
           output/parquet_session.cpp
           output/parquet_writer.cpp
           sirius_config.cpp

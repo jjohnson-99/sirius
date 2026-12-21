@@ -4,18 +4,13 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/utilities/error.hpp>
-#include <cudf/version_config.hpp>
 
 #include <rmm/aligned.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
 
-#if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12)
 #include <cuda/buffer>
 #include <cuda/memory_resource>
 #include <cuda/std/execution>
-#endif
-
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -31,13 +26,11 @@ using column_data_buffer = typename decltype(cudf::column::contents::data)::elem
 template <typename Buffer = column_data_buffer>
 [[nodiscard]] Buffer make_column_data_buffer(std::size_t bytes,
                                              ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             ::cuda::mr::device_resource_ref mr)
 {
   if constexpr (std::is_same_v<Buffer, rmm::device_buffer>) {
     return Buffer(bytes, stream, mr);
-  }
-#if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12)
-  else {
+  } else {
     return Buffer(
       stream,
       mr,
@@ -45,13 +38,12 @@ template <typename Buffer = column_data_buffer>
       ::cuda::no_init,
       ::cuda::std::execution::prop{::cuda::allocation_alignment, rmm::CUDA_ALLOCATION_ALIGNMENT});
   }
-#endif
 }
 
 [[nodiscard]] inline column_data_buffer copy_column_data_buffer(void const* source,
                                                                 std::size_t bytes,
                                                                 ::cuda::stream_ref stream,
-                                                                rmm::device_async_resource_ref mr)
+                                                                ::cuda::mr::device_resource_ref mr)
 {
   auto buffer = make_column_data_buffer(bytes, stream, mr);
   if (bytes != 0) {

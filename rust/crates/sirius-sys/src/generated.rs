@@ -20,6 +20,14 @@ pub const SIRIUS_INVALID_ARGUMENT: _bindgen_ty_1 = 5;
 pub const SIRIUS_INTERNAL_ERROR: _bindgen_ty_1 = 6;
 /// Hardware resolution or engine initialization failed.
 pub const SIRIUS_CONTEXT_INITIALIZATION: _bindgen_ty_1 = 7;
+/// The engine or its devices cannot run the plan.
+pub const SIRIUS_UNSUPPORTED: _bindgen_ty_1 = 8;
+/// A plan resource could not be bound.
+pub const SIRIUS_BINDING_MISMATCH: _bindgen_ty_1 = 9;
+/// A bound source is unreadable or mismatches the plan.
+pub const SIRIUS_SOURCE_MISMATCH: _bindgen_ty_1 = 10;
+/// Execution was cancelled.
+pub const SIRIUS_CANCELLED: _bindgen_ty_1 = 11;
 pub type _bindgen_ty_1 = ::core::ffi::c_uint;
 /// Fixed-width primitive type identifier. Unknown identifiers are rejected by construction.
 pub type sirius_data_type = u32;
@@ -59,6 +67,7 @@ const _: () = {
 pub type sirius_plan_node_kind = u32;
 pub const SIRIUS_NODE_PARQUET_SCAN: _bindgen_ty_3 = 1;
 pub const SIRIUS_NODE_FILTER: _bindgen_ty_3 = 2;
+pub const SIRIUS_NODE_OUTPUT: _bindgen_ty_3 = 12;
 pub type _bindgen_ty_3 = ::core::ffi::c_uint;
 /// Fixed-width comparison selector. Comparisons do not implicitly coerce types.
 pub type sirius_comparison = u32;
@@ -209,7 +218,7 @@ unsafe extern "C" {
 
  A name without a URI scheme is a native-byte local path. A name with a scheme-shaped
  prefix, such as data:1.parquet, is not a local path; use ./data:1.parquet to identify that
- literal POSIX filename. Relative paths use the working directory at future preparation time.
+ literal POSIX filename. Relative paths use the working directory at preparation time.
  A leading space or quote is part of the name. A name without a leading URI scheme remains a
  local path even if it looks like an S3 URI, and its escaped path appears in plan
  descriptions. Only a location accepted as S3 is displayed as `s3://<redacted>`.
@@ -223,12 +232,14 @@ unsafe extern "C" {
  not meet the S3 rules returns `SIRIUS_INVALID_ARGUMENT`; it is not treated as a local path.
  A diagnostic for an invalid location describes the rule without copying the supplied
  location into the message. A scan takes no credentials or configuration reference, and
- construction does not select a store. Future preparation can refuse an S3 location that
- construction accepts: the current object-store prefix matcher cannot serve a key containing
- `%`, an empty segment, a `.` or `..` segment, or a trailing slash.
+ construction does not select a store. Preparation currently refuses S3 sources. Once it
+ supports them, it can still refuse an S3 location that construction accepts: the current
+ object-store prefix matcher cannot serve a key containing `%`, an empty segment, a `.` or
+ `..` segment, or a trailing slash.
 
- No source is opened or schema inferred; preparation must bind the source
- and check its schema and engine support. schema and out_node must not be NULL.
+ Construction opens no source and infers no schema. Preparation binds the source
+ and checks engine support. The file schema is checked at open and optionally
+ during preparation. schema and out_node must not be NULL.
  ```c
  sirius_plan_node *scan = NULL;
  sirius_status status = sirius_plan_scan_parquet("data.parquet", 12, schema, &scan, NULL);
@@ -303,6 +314,18 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Create a named local output terminal, preserving the input schema. The name is copied
+ and must be nonempty UTF-8 without embedded NUL bytes.
+ Prepare requires this node at the root. input must be a nonterminal node.
+ The terminal retains its input. For counts-only execution, select SIRIUS_OUTPUT_DISCARD
+ with sirius_prepare_options_create_with_output_delivery() before preparing the plan.*/
+    pub fn sirius_plan_output(
+        input: *const sirius_plan_node,
+        name: *const ::core::ffi::c_char,
+        name_size: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Return the expression result type; zero for NULL.
  ```c
  sirius_data_type type = sirius_expression_type(predicate);
@@ -322,8 +345,8 @@ unsafe extern "C" {
     pub fn sirius_plan_node_get_kind(
         node: *const sirius_plan_node,
     ) -> sirius_plan_node_kind;
-    /** Borrow the input of a filter; NULL for a scan or NULL node. The returned node is
- owned by node. Retain it before releasing node if it is needed independently.
+    /** Borrow the input of a filter or output terminal; NULL for a scan or NULL node. The
+ returned node is owned by node. Retain it before releasing node if it is needed independently.
  ```c
  sirius_plan_node *input = sirius_plan_node_input(filtered);
  ```*/
@@ -355,10 +378,18 @@ unsafe extern "C" {
  out must not be NULL and is cleared before work. data may be NULL only when size is zero.
  Encoded input is limited to 16 MiB. Decoder allocations have no separate budget, and
  exhaustion during decoding can abort the process. On success, release *out with
- sirius_plan_release. On failure, *out is NULL and the common diagnostic rules apply.
+ sirius_plan_release(). On failure, *out is NULL and the common diagnostic rules apply.
  Native allocation failures preserve SIRIUS_ALLOCATION_FAILURE; unexpected failures,
  including caught Rust panics, return SIRIUS_INTERNAL_ERROR. No exceptions or panics cross
- the ABI. Thread safety and output-slot rules are those of sirius_plan_node.*/
+ the ABI. Thread safety and output-slot rules are those of sirius_plan_node.
+
+ ```c
+ sirius_plan *plan = NULL;
+ sirius_error *error = NULL;
+ sirius_status status = sirius_plan_from_substrait(data, size, &plan, &error);
+ if (status == SIRIUS_SUCCESS) { sirius_plan_release(plan); }
+ sirius_error_destroy(error);
+ ```*/
     pub fn sirius_plan_from_substrait(
         data: *const u8,
         size: usize,

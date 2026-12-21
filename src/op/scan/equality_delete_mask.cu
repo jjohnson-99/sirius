@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-#include "cudf/ast_compat.hpp"
-
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/types.hpp>
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory_resource>
 #include <thrust/count.h>
 #include <thrust/transform.h>
 
@@ -52,10 +52,10 @@ struct clear_if_matched {
 }  // anonymous namespace
 
 std::unique_ptr<cudf::column> make_anti_join_mask(
-  rmm::device_uvector<cudf::size_type> const& build_indices,
+  cudf::device_span<cudf::size_type const> build_indices,
   cudf::size_type n_rows,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  ::cuda::mr::device_resource_ref mr)
 {
   auto bool_col = cudf::make_fixed_width_column(
     cudf::data_type{cudf::type_id::BOOL8}, n_rows, cudf::mask_state::UNALLOCATED, stream, mr);
@@ -69,7 +69,7 @@ std::unique_ptr<cudf::column> make_anti_join_mask(
   return bool_col;
 }
 
-void clear_matched_rows(rmm::device_uvector<cudf::size_type> const& build_indices,
+void clear_matched_rows(cudf::device_span<cudf::size_type const> build_indices,
                         cudf::mutable_column_view mask,
                         ::cuda::stream_ref stream)
 {
@@ -83,7 +83,7 @@ void clear_matched_rows(rmm::device_uvector<cudf::size_type> const& build_indice
 
 cudf::size_type count_kept_rows(cudf::column_view const& mask,
                                 ::cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                ::cuda::mr::device_resource_ref mr)
 {
   return static_cast<cudf::size_type>(thrust::count(
     rmm::exec_policy(stream, mr), mask.data<uint8_t>(), mask.data<uint8_t>() + mask.size(), 1));
