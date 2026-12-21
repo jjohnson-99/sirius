@@ -402,6 +402,8 @@ set(TEST_SOURCES
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
     test/cpp/planner/test_bound_parquet_scan.cpp
     test/cpp/planner/test_build_filter_evidence.cpp
+    test/cpp/planner/test_build_side_choice.cpp
+    test/cpp/planner/test_join_dimension_after_aggregate.cpp
     test/cpp/planner/test_narrow_outer_join_counts.cpp
     test/cpp/planner/test_push_narrowing_expressions.cpp
     test/cpp/planner/test_copy_logical_plan.cpp
@@ -481,6 +483,7 @@ set(TEST_SOURCES
     test/cpp/scan/test_gpu_decode_strings.cpp
     test/cpp/scan/test_host_keep_mask.cpp
     test/cpp/scan/test_key_range_pruning.cpp
+    test/cpp/scan/test_lake_scan_request.cpp
     test/cpp/scan/test_gpu_native_decode.cpp
     test/cpp/scan/test_owning_table_view.cpp
     test/cpp/scan/test_parquet_byte_range.cpp
